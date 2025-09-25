@@ -1,0 +1,417 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>🚁 Smart Drone Controller v16.0 - Mission Planner</title>
+    <!-- Leaflet CSS - CRITICAL -->
+    <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
+    <link rel="stylesheet" href="/ui/style.css">
+</head>
+<body>
+
+<!-- Connection Status -->
+<div id="connection-indicator" class="connection-status disconnected">🔴 DISCONNECTED</div>
+
+<!-- Emergency Panel -->
+<div class="emergency-panel">
+    <div style="margin-bottom: 10px; font-size: 0.9em;">🚨 EMERGENCY</div>
+    <button class="emergency-btn" onclick="emergencyStop()">EMERGENCY STOP</button>
+</div>
+
+<div class="container">
+    <!-- Header -->
+    <div class="header">
+        <h1>🚁 Smart Drone Controller v16.0</h1>
+        <p>Enhanced Mission Planner with Interactive Map & Autonomous Flight Control</p>
+    </div>
+
+    <!-- Tabs -->
+    <div class="mission-tabs">
+        <button class="tab-btn active" onclick="switchTab('status')">📊 Status</button>
+        <button class="tab-btn" onclick="switchTab('control')">🎯 Control</button>
+        <button class="tab-btn" onclick="switchTab('auto-mission')">🗺️ Auto Mission</button>
+        <button class="tab-btn" onclick="switchTab('guided')">🎮 Guided Mode</button>
+        <button class="tab-btn" onclick="switchTab('map')">🌍 Mission Map</button>
+    </div>
+
+    <!-- Status Tab -->
+    <div id="status-tab" class="tab-content active">
+        <div class="dashboard">
+            <div class="card">
+                <h3>📊 Flight Status</h3>
+                <div class="status-controls">
+                    <button class="btn success" onclick="getQuickStatus()">⚡ Quick Status</button>
+                    <button class="btn" onclick="getFullStatus()">📊 Full Status</button>
+                    <button class="btn warning" onclick="refreshStatus()">🔄 Refresh</button>
+                </div>
+                <div class="status-grid">
+                    <div class="status-item">
+                        <div class="status-label">Connection</div>
+                        <div class="status-value" id="connection-status">❌ OFFLINE</div>
+                    </div>
+                    <div class="status-item">
+                        <div class="status-label">Armed</div>
+                        <div class="status-value" id="armed-status">❌ DISARMED</div>
+                    </div>
+                    <div class="status-item">
+                        <div class="status-label">Flight Mode</div>
+                        <div class="status-value" id="mode-status">UNKNOWN</div>
+                    </div>
+                    <div class="status-item">
+                        <div class="status-label">GPS</div>
+                        <div class="status-value" id="gps-status">0 SAT</div>
+                    </div>
+                    <div class="status-item">
+                        <div class="status-label">Battery</div>
+                        <div class="status-value" id="battery-status">0.0V</div>
+                    </div>
+                    <div class="status-item">
+                        <div class="status-label">Position</div>
+                        <div class="status-value" id="position-status">No Fix</div>
+                    </div>
+                </div>
+                <div class="status-info">
+                    <small id="status-update-info">Status: Not updated | Mode: On-Demand Only</small>
+                </div>
+                <div id="pre-arm-checks" class="pre-arm-checks"></div>
+            </div>
+            <div class="card">
+                <h3>🚀 Connection & Arming</h3>
+                <div class="input-group">
+                    <label>Connection String:</label>
+                    <input type="text" id="connection-string" value="/dev/ttyACM0" placeholder="e.g., /dev/ttyACM0, COM3, tcp:127.0.0.1:5760">
+                </div>
+                <div class="button-row">
+                    <button class="btn connect" onclick="connectDrone()">
+                        <span id="connect-text">🔌 Connect Drone</span>
+                    </button>
+                    <button class="btn" onclick="disconnectDrone()">🔌 Disconnect</button>
+                </div>
+                <div class="arming-section">
+                    <h4>🔧 Arming Options</h4>
+                    <div class="arm-controls-grid">
+                        <button class="btn success" id="smart-arm-btn" onclick="smartArm()">🔧 SMART ARM</button>
+                        <button class="btn" onclick="simpleArm()">⚡ SIMPLE ARM</button>
+                        <button class="btn force" onclick="forceArm()">⚠️ FORCE ARM</button>
+                        <button class="btn danger" onclick="disarmDrone()">🛑 DISARM</button>
+                    </div>
+                </div>
+                <div class="info-panel">
+                    <small>
+                        <strong>Smart ARM:</strong> Full pre-flight checks<br>
+                        <strong>Simple ARM:</strong> Basic arm command<br>
+                        <strong>Force ARM:</strong> Bypass safety checks
+                    </small>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <!-- Control Tab -->
+    <div id="control-tab" class="tab-content">
+        <div class="dashboard">
+            <div class="card">
+                <h3>🎯 Flight Control</h3>
+                <div class="input-group">
+                    <label>Flight Mode:</label>
+                    <select id="flight-mode">
+                        <option value="STABILIZE">STABILIZE - Manual control with self-leveling</option>
+                        <option value="GUIDED">GUIDED - GPS guided flight</option>
+                        <option value="LOITER">LOITER - Hold position with GPS</option>
+                        <option value="RTL">RTL - Return to Launch</option>
+                        <option value="AUTO">AUTO - Follow pre-programmed mission</option>
+                        <option value="ALT_HOLD">ALT_HOLD - Maintain altitude</option>
+                        <option value="LAND">LAND - Automatic landing</option>
+                    </select>
+                    <button class="btn warning" onclick="setMode()">🎯 Set Flight Mode</button>
+                </div>
+                <div class="control-section">
+                    <button class="btn success" onclick="takeoffSequence()">🛫 Takeoff</button>
+                    <button class="btn warning" onclick="landingSequence()">🛬 Landing</button>
+                    <button class="btn" onclick="returnToLaunch()">🏠 Return to Launch</button>
+                    <button class="btn danger" onclick="emergencyLand()">🚨 Emergency Land</button>
+                </div>
+                <div class="input-group">
+                    <label>Throttle Control:</label>
+                    <div style="display: flex; align-items: center; gap: 10px;">
+                        <input type="range" id="throttle-slider" min="1000" max="2000" value="1500"
+                               onchange="updateThrottleDisplay()" style="flex: 1;">
+                        <input type="number" id="throttle-value" min="1000" max="2000" value="1500"
+                               onchange="updateThrottleSlider()" style="width: 80px;">
+                    </div>
+                    <div id="throttle-display" style="text-align: center; margin-top: 10px; font-weight: bold;">1500 (50.0%)</div>
+                    <button class="btn warning" onclick="setThrottle()">🎛️ Set Throttle</button>
+                </div>
+                <div class="control-section">
+                    <button class="btn" onclick="getHealthCheck()">🩺 Health Check</button>
+                    <button class="btn" onclick="getPreArmChecks()">✅ Pre-Arm Checks</button>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <!-- Auto Mission Tab -->
+    <div id="auto-mission-tab" class="tab-content">
+        <div class="dashboard">
+            <div class="card">
+                <h3>🗺️ Auto Mission Control</h3>
+                <div class="mission-info">
+                    <div class="status-item">
+                        <div class="status-label">Mission Status</div>
+                        <div class="status-value" id="mission-status">IDLE</div>
+                    </div>
+                    <div class="status-item">
+                        <div class="status-label">Waypoints</div>
+                        <div class="status-value" id="waypoint-count">0</div>
+                    </div>
+                    <div class="status-item">
+                        <div class="status-label">Current WP</div>
+                        <div class="status-value" id="current-waypoint">-</div>
+                    </div>
+                </div>
+                <div class="control-section">
+                    <button class="btn" onclick="getMissionStatus()">📊 Mission Status</button>
+                    <button class="btn success" onclick="uploadMission()">📤 Upload Mission</button>
+                    <button class="btn success" onclick="startMission()">▶️ Start Mission</button>
+                    <button class="btn warning" onclick="pauseMission()">⏸️ Pause</button>
+                    <button class="btn warning" onclick="resumeMission()">▶️ Resume</button>
+                    <button class="btn danger" onclick="stopMission()">⏹️ Stop Mission</button>
+                </div>
+                <div class="control-section">
+                    <button class="btn" onclick="clearMission()">🗑️ Clear Mission</button>
+                </div>
+                <div class="waypoint-entry">
+                    <h4>📍 Add Waypoint</h4>
+                    <div class="input-row">
+                        <input type="number" id="wp-lat" placeholder="Latitude" step="0.000001">
+                        <input type="number" id="wp-lon" placeholder="Longitude" step="0.000001">
+                        <input type="number" id="wp-alt" placeholder="Altitude (m)" value="10">
+                        <select id="wp-action">
+                            <option value="WAYPOINT">Waypoint</option>
+                            <option value="TAKEOFF">Takeoff</option>
+                            <option value="LAND">Land</option>
+                            <option value="LOITER">Loiter</option>
+                        </select>
+                    </div>
+                    <button class="btn success" onclick="addWaypoint()">➕ Add Waypoint</button>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <!-- Guided Mode Tab -->
+    <div id="guided-tab" class="tab-content">
+        <div class="dashboard">
+            <div class="card">
+                <h3>🎮 Guided Mode Control</h3>
+                <div class="mission-info">
+                    <div class="status-item">
+                        <div class="status-label">Guided Status</div>
+                        <div class="status-value" id="guided-status">IDLE</div>
+                    </div>
+                    <div class="status-item">
+                        <div class="status-label">Target Distance</div>
+                        <div class="status-value" id="target-distance">-</div>
+                    </div>
+                    <div class="status-item">
+                        <div class="status-label">Queue Length</div>
+                        <div class="status-value" id="queue-length">0</div>
+                    </div>
+                </div>
+                <div class="control-section">
+                    <button class="btn success" onclick="enterGuidedMode()">🎮 Enter Guided</button>
+                    <button class="btn" onclick="exitGuidedMode()">🚪 Exit Guided</button>
+                    <button class="btn warning" onclick="holdPosition()">⏸️ Hold Position</button>
+                    <button class="btn" onclick="getGuidedStatus()">📊 Guided Status</button>
+                </div>
+                <div class="waypoint-entry">
+                    <h4>📍 Go-To Location</h4>
+                    <div class="input-row">
+                        <input type="number" id="goto-lat" placeholder="Latitude" step="0.000001">
+                        <input type="number" id="goto-lon" placeholder="Longitude" step="0.000001">
+                        <input type="number" id="goto-alt" placeholder="Altitude (m)" value="10">
+                    </div>
+                    <div class="control-section">
+                        <button class="btn success" onclick="gotoLocation()">🎯 Go To Location</button>
+                        <button class="btn" onclick="addToQueue()">➕ Add to Queue</button>
+                    </div>
+                </div>
+                <div class="waypoint-entry">
+                    <h4>🧭 Relative Movement</h4>
+                    <div class="input-row">
+                        <input type="number" id="rel-north" placeholder="North (m)" value="0">
+                        <input type="number" id="rel-east" placeholder="East (m)" value="0">
+                        <input type="number" id="rel-down" placeholder="Down (m)" value="0">
+                    </div>
+                    <button class="btn warning" onclick="gotoRelative()">🧭 Move Relative</button>
+                </div>
+                <div class="control-section">
+                    <button class="btn success" onclick="executeQueue()">▶️ Execute Queue</button>
+                    <button class="btn danger" onclick="clearQueue()">🗑️ Clear Queue</button>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <!-- FIXED Mission Map Tab -->
+    <div id="map-tab" class="tab-content">
+        <!-- Full Width Map Section -->
+        <div class="full-width-map-section">
+            <!-- Map Controls -->
+            <div class="map-controls-bar">
+                <button class="btn success" onclick="centerOnDrone()">🎯 Center on Drone</button>
+                <button class="btn warning" onclick="testDroneMarker()">🚁 Add Drone</button>
+                <button class="btn warning" onclick="forceMapRefresh()">🔄 Refresh Map</button>
+                <button class="btn danger" onclick="clearMapWaypoints()">🗑️ Clear All</button>
+                <button class="btn success" onclick="uploadMapMission()">📤 Upload Mission</button>
+                <div class="map-instructions">Click map to add waypoints | Right-click to remove</div>
+            </div>
+
+            <!-- THE MAP CONTAINER -->
+            <div id="mission-map" class="mission-map-container"></div>
+        </div>
+
+        <!-- Bottom Waypoint Section -->
+        <div class="bottom-waypoint-section">
+            <!-- Left: Waypoint List -->
+            <div class="waypoint-list-panel">
+                <div class="waypoint-list-header">
+                    <h4>📋 Mission Waypoints (<span id="waypoint-count-display">0</span>)</h4>
+                    <div class="waypoint-quick-controls">
+                        <button class="btn small success" onclick="addTakeoffWaypoint()">🛫</button>
+                        <button class="btn small warning" onclick="addLandWaypoint()">🛬</button>
+                        <button class="btn small" onclick="addRTLWaypoint()">🏠</button>
+                        <button class="btn small danger" onclick="clearWaypointList()">🗑️</button>
+                    </div>
+                </div>
+                <div class="waypoint-table-container">
+                    <table id="waypoint-table" class="waypoint-table">
+                        <thead>
+                        <tr>
+                            <th>#</th>
+                            <th>Type</th>
+                            <th>Lat</th>
+                            <th>Lon</th>
+                            <th>Alt</th>
+                            <th>Actions</th>
+                        </tr>
+                        </thead>
+                        <tbody id="waypoint-table-body">
+                        <tr class="empty-waypoints">
+                            <td colspan="6" style="text-align: center; color: #999; padding: 20px;">
+                                No waypoints. Click on map to add.
+                            </td>
+                        </tr>
+                        </tbody>
+                    </table>
+                </div>
+            </div>
+
+            <!-- Right: Quick Add Form -->
+            <div class="quick-add-panel">
+                <h4>➕ Quick Add</h4>
+                <div class="quick-add-grid">
+                    <select id="quick-action">
+                        <option value="WAYPOINT">✈️ Waypoint</option>
+                        <option value="TAKEOFF">🛫 Takeoff</option>
+                        <option value="LAND">🛬 Land</option>
+                        <option value="RTL">🏠 RTL</option>
+                        <option value="LOITER">⭕ Loiter</option>
+                    </select>
+                    <input type="number" id="quick-lat" placeholder="Latitude" step="0.000001">
+                    <input type="number" id="quick-lon" placeholder="Longitude" step="0.000001">
+                    <input type="number" id="quick-alt" placeholder="Alt (m)" value="10">
+                    <input type="number" id="quick-speed" placeholder="Speed" value="5">
+                    <button class="btn success" onclick="addQuickWaypoint()">➕ Add</button>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <!-- System Response Panel -->
+    <div class="response-panel">
+        <h3>📱 System Response & Telemetry</h3>
+        <div class="response-controls">
+            <button class="btn small success" onclick="toggleAutoScroll()">📜 Auto-Scroll: <span id="auto-scroll-status">ON</span></button>
+            <button class="btn small" onclick="exportResults()">📥 Export</button>
+            <button class="btn small danger" onclick="clearResults()">🗑️ Clear</button>
+        </div>
+        <div id="result" class="result">
+            Mission Planner ready. Status monitoring is ON-DEMAND ONLY - use status buttons to get updates...
+        </div>
+    </div>
+</div>
+
+<!-- Leaflet JavaScript -->
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<script src="/ui/script.js"></script>
+
+<!-- Additional Functions -->
+<script>
+    function setThrottle() {
+        const throttleValue = parseInt(document.getElementById('throttle-value').value);
+        fetch('/throttle', {
+            method: 'POST',
+            headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify({throttle: throttleValue})
+        })
+        .then(response => response.json())
+        .then(data => showResult(data, true))
+        .catch(error => showResult({status: 'error', message: 'Throttle control failed: ' + error.message}, false));
+    }
+
+    function testDroneMarker() {
+        const testLat = 17.407667;
+        const testLon = 78.508312;
+
+        if (!missionMap) {
+            switchTab('map');
+            setTimeout(() => testDroneMarker(), 1000);
+            return;
+        }
+
+        if (droneMarker) {
+            missionMap.removeLayer(droneMarker);
+        }
+
+        droneMarker = L.marker([testLat, testLon], {
+            icon: L.divIcon({
+                className: 'test-drone-icon',
+                html: '<div style="background: #ff0000; color: white; width: 30px; height: 30px; border-radius: 50%; display: flex; align-items: center; justify-content: center; font-size: 16px; border: 3px solid white; box-shadow: 0 0 10px rgba(255,0,0,0.8); animation: pulse 2s infinite;">🚁</div>',
+                iconSize: [30, 30],
+                iconAnchor: [15, 15]
+            })
+        }).addTo(missionMap);
+
+        droneMarker.bindPopup(`
+            <div style="text-align: center; color: black; font-weight: bold;">
+                <h4 style="color: #ff0000;">🚁 TEST DRONE</h4>
+                <p>Lat: ${testLat}<br>Lon: ${testLon}</p>
+                <button onclick="centerOnDrone()" style="background:#2196f3;color:white;border:none;padding:5px 10px;border-radius:3px;cursor:pointer;">Center</button>
+            </div>
+        `).openPopup();
+
+        dronePosition = { lat: testLat, lon: testLon };
+        missionMap.setView([testLat, testLon], 16);
+
+        showResult({status: 'success', message: 'RED test drone marker added'}, true);
+    }
+
+    function forceMapRefresh() {
+        if (missionMap) {
+            try {
+                missionMap.remove();
+                missionMap = null;
+            } catch (e) {}
+        }
+        setTimeout(() => {
+            initializeMap();
+            setTimeout(() => testDroneMarker(), 500);
+        }, 200);
+    }
+
+    console.log('🚁 Mission Planner v16.0 Loaded');
+</script>
+</body>
+</html>
