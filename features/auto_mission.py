@@ -1,12 +1,22 @@
 """
-Auto Mission Controller
+Auto Mission Controller (AUTO only, with inline FastAPI endpoints)
 
-Composes Arming, Mode, and Throttle controllers to run waypoint missions.
+- AUTO: Upload mission to FC and run in AUTO mode
+- No GUIDED support in this version
+- Inline FastAPI router exposes /mission/* endpoints without a separate routes file
 """
 
 from typing import List, Dict, Any, Optional
 import time
 from pymavlink import mavutil
+
+# Optional FastAPI dependencies for inline endpoints
+try:
+    from fastapi import APIRouter, HTTPException
+    from pydantic import BaseModel
+    FASTAPI_AVAILABLE = True
+except Exception:
+    FASTAPI_AVAILABLE = False
 
 # Local imports (match your features package layout)
 from connect import DroneConnector
@@ -31,7 +41,7 @@ class AutoMission:
         # External code expects this list to exist and be readable
         self.waypoints: List[Dict[str, Any]] = []
 
-        # Runtime state
+        # AUTO runtime state
         self._mission_uploaded = False
         self._mission_active = False
         self._last_upload_error: Optional[str] = None
@@ -75,7 +85,7 @@ class AutoMission:
             "total_waypoints": len(self.waypoints),
         }
 
-    # ---------------- Upload to FC ----------------
+    # ---------------- Upload to FC (AUTO only) ----------------
     def upload_mission(self, timeout: float = 10.0) -> Dict[str, Any]:
         if not self.connector.is_connected():
             return {"status": "error", "message": "Not connected"}
@@ -181,7 +191,7 @@ class AutoMission:
             self._last_upload_error = str(e)
             return {"status": "error", "message": f"Upload failed: {e}"}
 
-    # ---------------- Start / Pause / Resume / Stop ----------------
+    # ---------------- Start / Pause / Resume / Stop (AUTO only) ----------------
     def start_mission(self) -> Dict[str, Any]:
         if not self.connector.is_connected():
             return {"status": "error", "message": "Not connected"}
@@ -207,8 +217,11 @@ class AutoMission:
                 return {"status": "error", "message": self._last_start_error, "mode_change": mode_result}
 
             # Optionally nudge throttle if needed (kept conservative)
-            self.throttle.auto_ramp_enabled = True
-            self.throttle.set_throttle(max(self.throttle.min_throttle, 1100))
+            try:
+                self.throttle.auto_ramp_enabled = True
+                self.throttle.set_throttle(max(self.throttle.min_throttle, 1100))
+            except Exception:
+                pass
 
             # Start mission at item 0 if FC requires explicit command
             con = self.connector.get_connection()
@@ -255,7 +268,10 @@ class AutoMission:
     def stop_mission(self) -> Dict[str, Any]:
         # Stop mission by switching to RTL for safety
         result = self.mode.set_mode("RTL")
-        self.throttle.stop_throttle_override()
+        try:
+            self.throttle.stop_throttle_override()
+        except Exception:
+            pass
         self._mission_active = False
         if result.get("status") == "success":
             return {"status": "success", "message": "Mission stopped", "mission_status": "ABORTED"}
@@ -297,9 +313,100 @@ class AutoMission:
         return mavutil.mavlink.MAV_CMD_NAV_WAYPOINT
 
     # Called by app shutdown
-    def _stop_mission_monitoring(self):
-        # No background thread here, just ensure throttle override is released
+    def stop_mission_monitoring(self):
+        # public-friendly name
         try:
             self.throttle.stop_throttle_override()
         except Exception:
             pass
+
+    # Back-compat alias if older code references the private name
+    _stop_mission_monitoring = stop_mission_monitoring
+
+    # ---------------- Inline FastAPI endpoints (AUTO only) ----------------
+    def build_router(self) -> "APIRouter":
+        """
+        Returns an APIRouter bound to this instance under /mission (AUTO only):
+          POST /mission/waypoint          -> add_waypoint
+          POST /mission/upload            -> upload_mission
+          POST /mission/start             -> start_mission
+          POST /mission/pause             -> pause_mission
+          POST /mission/resume            -> resume_mission
+          POST /mission/stop              -> stop_mission
+          POST /mission/clear             -> clear_mission
+          GET  /mission/status            -> get_mission_status
+        """
+        if not FASTAPI_AVAILABLE:
+            raise RuntimeError("fastapi is not installed; cannot build router")
+
+        router = APIRouter(prefix="/mission", tags=["Auto Mission"])
+
+        class MissionWaypointRequest(BaseModel):
+            lat: float
+            lon: float
+            alt: float = 10.0
+            action: str = "WAYPOINT"
+            speed: float = 5.0
+            loiter_time: float = 0.0
+
+        @router.post("/waypoint")
+        async def mission_add_waypoint(wp: MissionWaypointRequest):
+            result = self.add_waypoint(
+                lat=wp.lat,
+                lon=wp.lon,
+                alt=wp.alt,
+                action=wp.action,
+                speed=wp.speed,
+                loiter_time=wp.loiter_time,
+            )
+            if result.get("status") != "success":
+                raise HTTPException(status_code=400, detail=result.get("message", "Add waypoint failed"))
+            return result
+
+        @router.post("/upload")
+        async def mission_upload():
+            result = self.upload_mission()
+            if result.get("status") != "success":
+                raise HTTPException(status_code=400, detail=result.get("message", "Upload failed"))
+            return result
+
+        @router.post("/start")
+        async def mission_start():
+            result = self.start_mission()
+            if result.get("status") != "success":
+                raise HTTPException(status_code=400, detail=result.get("message", "Start failed"))
+            return result
+
+        @router.post("/pause")
+        async def mission_pause():
+            result = self.pause_mission()
+            if result.get("status") != "success":
+                raise HTTPException(status_code=400, detail=result.get("message", "Pause failed"))
+            return result
+
+        @router.post("/resume")
+        async def mission_resume():
+            result = self.resume_mission()
+            if result.get("status") != "success":
+                raise HTTPException(status_code=400, detail=result.get("message", "Resume failed"))
+            return result
+
+        @router.post("/stop")
+        async def mission_stop():
+            result = self.stop_mission()
+            if result.get("status") != "success":
+                raise HTTPException(status_code=400, detail=result.get("message", "Stop failed"))
+            return result
+
+        @router.post("/clear")
+        async def mission_clear():
+            result = self.clear_mission()
+            if result.get("status") not in ("success", "warning"):
+                raise HTTPException(status_code=400, detail=result.get("message", "Clear failed"))
+            return result
+
+        @router.get("/status")
+        async def mission_status():
+            return self.get_mission_status()
+
+        return router

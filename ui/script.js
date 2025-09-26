@@ -1,1832 +1,809 @@
-// Global variables for mission planning
-let missionMap;
-let droneMarker;
-let waypoints = [];
-let missionWaypoints = [];
-let currentTab = 'status';
+
+/* ---------------------- Global State ---------------------- */
+let missionMap = null;
+let droneMarker = null;
 let dronePosition = { lat: 0, lon: 0 };
-let isConnected = false;
-let isArmed = false;
+let waypointMarkers = [];
+let missionWaypoints = []; // [{lat, lon, alt, action, speed}]
 let autoScrollEnabled = true;
-let resultHistory = [];
 
-// Initialize mission planner
-document.addEventListener('DOMContentLoaded', function() {
-    updateThrottleDisplay();
-    updateStatusInfo("System ready - Status monitoring: ON-DEMAND", "normal");
-
-    // Auto-connect after 2 seconds
-    setTimeout(connectDrone, 2000);
-
-    showResult({
-        status: 'info',
-        message: 'Drone Controller v16.0 - Mission Planner loaded',
-        details: 'Features: Auto Mission, Guided Mode, Interactive Map',
-        recommendations: [
-            'Connect to drone first',
-            'Use Map tab for visual mission planning',
-            'Auto Mission for autonomous flight',
-            'Guided Mode for real-time control'
-        ]
-    }, true);
-
-    console.log('🚁 Drone Mission Planner v16.0 Initialized');
-});
-
-// Tab Management
-function switchTab(tabName) {
-    // Hide all tabs
-    document.querySelectorAll('.tab-content').forEach(tab => {
-        tab.classList.remove('active');
-    });
-
-    document.querySelectorAll('.tab-btn').forEach(btn => {
-        btn.classList.remove('active');
-    });
-
-    // Show selected tab
-    document.getElementById(tabName + '-tab').classList.add('active');
-    event.target.classList.add('active');
-
-    currentTab = tabName;
-
-    // Initialize map when map tab is accessed
-    if (tabName === 'map' && !missionMap) {
-        setTimeout(initializeMap, 100);
-    }
-}
-
-// Map Management
-function initializeMap() {
-    if (missionMap) return;
-
-    // Initialize map centered on default location (San Francisco)
-    missionMap = L.map('mission-map').setView([37.7749, -122.4194], 13);
-
-    // Add tile layer
-    L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
-        attribution: '© OpenStreetMap contributors',
-        maxZoom: 19
-    }).addTo(missionMap);
-
-    // Add click handler for adding waypoints
-    missionMap.on('click', function(e) {
-        addWaypointToMap(e.latlng.lat, e.latlng.lng);
-    });
-
-    // Add context menu for removing waypoints
-    missionMap.on('contextmenu', function(e) {
-        e.originalEvent.preventDefault();
-        removeNearestWaypoint(e.latlng.lat, e.latlng.lng);
-    });
-
-    console.log('🗺️ Mission map initialized');
-    showResult({status: 'success', message: 'Mission map initialized successfully'}, true);
-}
-
-function addWaypointToMap(lat, lon, alt = 10) {
-    if (!missionMap) return;
-
-    const waypoint = {
-        seq: missionWaypoints.length,
-        lat: lat,
-        lon: lon,
-        alt: alt,
-        action: 'WAYPOINT'
-    };
-
-    missionWaypoints.push(waypoint);
-
-    // Create marker
-    const marker = L.circleMarker([lat, lon], {
-        radius: 8,
-        fillColor: '#2196f3',
-        color: 'white',
-        weight: 2,
-        opacity: 1,
-        fillOpacity: 0.8
-    }).addTo(missionMap);
-
-    // Add popup
-    marker.bindPopup(`
-        <div style="color: white; font-weight: bold;">
-            <b>Waypoint ${waypoint.seq + 1}</b><br>
-            Lat: ${lat.toFixed(6)}<br>
-            Lon: ${lon.toFixed(6)}<br>
-            Alt: ${alt}m<br>
-            <button onclick="removeWaypointFromMap(${waypoint.seq})" style="background:#f44336;color:white;border:none;padding:5px;border-radius:3px;margin-top:5px;cursor:pointer;">Remove</button>
-        </div>
-    `);
-
-    waypoint.marker = marker;
-
-    // Draw line to previous waypoint
-    if (missionWaypoints.length > 1) {
-        const prevWP = missionWaypoints[missionWaypoints.length - 2];
-        const line = L.polyline([
-            [prevWP.lat, prevWP.lon],
-            [lat, lon]
-        ], {color: '#2196f3', weight: 3, opacity: 0.7}).addTo(missionMap);
-        waypoint.line = line;
-    }
-
-    updateWaypointCount();
-    showResult({
-        status: 'success',
-        message: `Waypoint ${waypoint.seq + 1} added to map`,
-        details: `Location: (${lat.toFixed(6)}, ${lon.toFixed(6)}, ${alt}m)`
-    }, true);
-
-    console.log(`📍 Waypoint ${waypoint.seq + 1} added to map at (${lat.toFixed(6)}, ${lon.toFixed(6)})`);
-}
-
-function removeWaypointFromMap(seq) {
-    const wpIndex = missionWaypoints.findIndex(wp => wp.seq === seq);
-    if (wpIndex === -1) return;
-
-    const waypoint = missionWaypoints[wpIndex];
-
-    // Remove marker and line
-    if (waypoint.marker) {
-        missionMap.removeLayer(waypoint.marker);
-    }
-    if (waypoint.line) {
-        missionMap.removeLayer(waypoint.line);
-    }
-
-    // Remove from array
-    missionWaypoints.splice(wpIndex, 1);
-
-    // Resequence remaining waypoints
-    missionWaypoints.forEach((wp, index) => {
-        wp.seq = index;
-        if (wp.marker) {
-            wp.marker.getPopup().setContent(`
-                <div style="color: white; font-weight: bold;">
-                    <b>Waypoint ${index + 1}</b><br>
-                    Lat: ${wp.lat.toFixed(6)}<br>
-                    Lon: ${wp.lon.toFixed(6)}<br>
-                    Alt: ${wp.alt}m<br>
-                    <button onclick="removeWaypointFromMap(${index})" style="background:#f44336;color:white;border:none;padding:5px;border-radius:3px;margin-top:5px;cursor:pointer;">Remove</button>
-                </div>
-            `);
-        }
-    });
-
-    updateWaypointCount();
-    showResult({
-        status: 'success',
-        message: `Waypoint ${seq + 1} removed from map`,
-        details: `${missionWaypoints.length} waypoints remaining`
-    }, true);
-
-    console.log(`📍 Waypoint ${seq + 1} removed from map`);
-}
-
-function removeNearestWaypoint(lat, lon) {
-    if (missionWaypoints.length === 0) return;
-
-    let nearestIndex = 0;
-    let minDistance = Number.MAX_VALUE;
-
-    missionWaypoints.forEach((wp, index) => {
-        const distance = Math.sqrt(
-            Math.pow(wp.lat - lat, 2) + Math.pow(wp.lon - lon, 2)
-        );
-        if (distance < minDistance) {
-            minDistance = distance;
-            nearestIndex = index;
-        }
-    });
-
-    // Remove if within reasonable distance (about 100m at zoom 13)
-    if (minDistance < 0.001) {
-        removeWaypointFromMap(nearestIndex);
-    }
-}
-
-function clearMapWaypoints() {
-    if (!missionMap) {
-        showResult({status: 'error', message: 'Map not initialized'}, false);
-        return;
-    }
-
-    const waypointCount = missionWaypoints.length;
-
-    missionWaypoints.forEach(wp => {
-        if (wp.marker) missionMap.removeLayer(wp.marker);
-        if (wp.line) missionMap.removeLayer(wp.line);
-    });
-
-    missionWaypoints = [];
-    updateWaypointCount();
-
-    showResult({
-        status: 'success',
-        message: `Map waypoints cleared (${waypointCount} removed)`
-    }, true);
-}
-
-// Enhanced drone marker with visual indicators
-function updateDroneMarker(lat, lon, heading = 0) {
-    if (!lat || !lon || lat === 0 || lon === 0) return;
-
-    dronePosition = { lat: lat, lon: lon };
-
-    if (!missionMap) return;
-
-    // Remove existing drone marker
-    if (droneMarker) {
-        missionMap.removeLayer(droneMarker);
-    }
-
-    // Create custom drone icon with animation
-    const droneIcon = L.divIcon({
-        className: 'drone-icon',
-        html: `
-            <div class="drone-marker-container">
-                <div class="drone-pulse-ring"></div>
-                <div class="drone-pulse-ring-2"></div>
-                <div class="drone-main-marker" style="transform: rotate(${heading}deg)">
-                    <div class="drone-body">🚁</div>
-                    <div class="drone-direction-arrow">▲</div>
-                </div>
-                <div class="drone-label">DRONE</div>
-            </div>
-        `,
-        iconSize: [60, 60],
-        iconAnchor: [30, 30]
-    });
-
-    droneMarker = L.marker([lat, lon], { icon: droneIcon }).addTo(missionMap);
-
-    droneMarker.bindPopup(`
-        <div style="color: white; font-weight: bold; text-align: center;">
-            <h4 style="margin: 0 0 10px 0; color: #4caf50;">🚁 DRONE POSITION</h4>
-            <div style="background: rgba(0,0,0,0.3); padding: 8px; border-radius: 5px; margin: 5px 0;">
-                <strong>Coordinates:</strong><br>
-                Lat: ${lat.toFixed(6)}<br>
-                Lon: ${lon.toFixed(6)}
-            </div>
-            <div style="background: rgba(0,0,0,0.3); padding: 8px; border-radius: 5px; margin: 5px 0;">
-                <strong>Heading:</strong> ${heading}°
-            </div>
-            <button onclick="centerOnDrone()" style="background:#2196f3;color:white;border:none;padding:8px 16px;border-radius:5px;margin:5px;cursor:pointer;font-weight:bold;">🎯 Center Map</button>
-            <button onclick="addDroneWaypoint()" style="background:#4caf50;color:white;border:none;padding:8px 16px;border-radius:5px;margin:5px;cursor:pointer;font-weight:bold;">📍 Add Waypoint Here</button>
-        </div>
-    `);
-
-    console.log(`🚁 Enhanced drone marker updated: ${lat.toFixed(6)}, ${lon.toFixed(6)}, heading: ${heading}°`);
-}
-
-// Add waypoint at drone's current position
-function addDroneWaypoint() {
-    if (dronePosition.lat && dronePosition.lon) {
-        addWaypointToMap(dronePosition.lat, dronePosition.lon, 10);
-        showResult({
-            status: 'success',
-            message: 'Waypoint added at drone position',
-            details: `Location: (${dronePosition.lat.toFixed(6)}, ${dronePosition.lon.toFixed(6)})`
-        }, true);
-    }
-}
-
-// Enhanced center drone with visual feedback
-function centerOnDrone() {
-    if (!missionMap) {
-        showResult({status: 'error', message: 'Map not initialized. Switch to Map tab first.'}, false);
-        return;
-    }
-
-    if (!dronePosition.lat || dronePosition.lat === 0) {
-        showResult({status: 'error', message: 'No drone position available. Connect and get status first.'}, false);
-        return;
-    }
-
-    // Zoom level 20 gives approximately 4 meter view
-    missionMap.setView([dronePosition.lat, dronePosition.lon], 20);
-
-    // Flash the drone marker for visual feedback
-    if (droneMarker) {
-        const markerElement = droneMarker.getElement();
-        if (markerElement) {
-            markerElement.classList.add('drone-flash');
-            setTimeout(() => {
-                markerElement.classList.remove('drone-flash');
-            }, 2000);
-        }
-    }
-
-    showResult({
-        status: 'success',
-        message: 'Map centered on drone position',
-        details: `Location: (${dronePosition.lat.toFixed(6)}, ${dronePosition.lon.toFixed(6)}) at 4m zoom`
-    }, true);
-
-    console.log(`🎯 Map centered on drone: ${dronePosition.lat}, ${dronePosition.lon}`);
-}
-
-function updateWaypointCount() {
-    const countElement = document.getElementById('waypoint-count');
-    if (countElement) {
-        countElement.textContent = missionWaypoints.length;
-    }
-}
-
-// FIXED: uploadMapMission function
-async function uploadMapMission() {
-    if (!missionMap) {
-        showResult({status: 'error', message: 'Map not initialized'}, false);
-        return;
-    }
-
-    if (missionWaypoints.length === 0) {
-        showResult({status: 'error', message: 'No waypoints to upload. Click on map to add waypoints first.'}, false);
-        return;
-    }
-
-    try {
-        showResult({status: 'info', message: `Uploading ${missionWaypoints.length} waypoints from map...`}, true);
-
-        // First, clear existing mission
-        try {
-            await fetch('/auto_mission/clear', { method: 'POST' });
-        } catch (e) {
-            console.log('Clear mission failed, continuing...');
-        }
-
-        // Add each waypoint to backend
-        let successCount = 0;
-        for (const wp of missionWaypoints) {
-            try {
-                const response = await fetch('/auto_mission/add_waypoint', {
-                    method: 'POST',
-                    headers: {'Content-Type': 'application/json'},
-                    body: JSON.stringify({
-                        lat: wp.lat,
-                        lon: wp.lon,
-                        alt: wp.alt,
-                        action: wp.action || 'WAYPOINT'
-                    })
-                });
-
-                if (response.ok) {
-                    successCount++;
-                } else {
-                    console.log(`Failed to add waypoint ${wp.seq + 1}`);
-                }
-            } catch (error) {
-                console.log(`Error adding waypoint ${wp.seq + 1}: ${error}`);
-            }
-        }
-
-        if (successCount === 0) {
-            showResult({status: 'error', message: 'Failed to add any waypoints to mission'}, false);
-            return;
-        }
-
-        // Upload mission to drone
-        const uploadResponse = await fetch('/auto_mission/upload', { method: 'POST' });
-        const data = await uploadResponse.json();
-
-        if (uploadResponse.ok) {
-            const statusElement = document.getElementById('mission-status');
-            if (statusElement) {
-                statusElement.textContent = 'READY';
-            }
-            showResult({
-                status: 'success',
-                message: `Mission uploaded successfully!`,
-                details: `${successCount}/${missionWaypoints.length} waypoints uploaded`,
-                recommendations: ['Mission is ready to start', 'Switch to Auto Mission tab to control']
-            }, true);
-        } else {
-            showResult(data, false);
-        }
-
-    } catch (error) {
-        showResult({
-            status: 'error',
-            message: 'Mission upload failed',
-            details: error.message
-        }, false);
-    }
-}
-
-// Auto Mission Functions
-async function uploadMission() {
-    if (missionWaypoints.length === 0) {
-        showResult({status: 'error', message: 'No waypoints to upload. Use Map tab or add waypoints manually.'}, false);
-        return;
-    }
-
-    // Use the map upload function
-    return uploadMapMission();
-}
-
-async function startMission() {
-    try {
-        const response = await fetch('/auto_mission/start', { method: 'POST' });
-        const data = await response.json();
-        showResult(data, response.ok);
-
-        if (response.ok) {
-            const statusElement = document.getElementById('mission-status');
-            if (statusElement) {
-                statusElement.textContent = 'ACTIVE';
-            }
-        }
-    } catch (error) {
-        showResult({status: 'error', message: 'Start mission failed: ' + error.message}, false);
-    }
-}
-
-async function pauseMission() {
-    try {
-        const response = await fetch('/auto_mission/pause', { method: 'POST' });
-        const data = await response.json();
-        showResult(data, response.ok);
-
-        if (response.ok) {
-            const statusElement = document.getElementById('mission-status');
-            if (statusElement) {
-                statusElement.textContent = 'PAUSED';
-            }
-        }
-    } catch (error) {
-        showResult({status: 'error', message: 'Pause mission failed: ' + error.message}, false);
-    }
-}
-
-async function resumeMission() {
-    try {
-        const response = await fetch('/auto_mission/resume', { method: 'POST' });
-        const data = await response.json();
-        showResult(data, response.ok);
-
-        if (response.ok) {
-            const statusElement = document.getElementById('mission-status');
-            if (statusElement) {
-                statusElement.textContent = 'ACTIVE';
-            }
-        }
-    } catch (error) {
-        showResult({status: 'error', message: 'Resume mission failed: ' + error.message}, false);
-    }
-}
-
-async function stopMission() {
-    try {
-        const response = await fetch('/auto_mission/stop', { method: 'POST' });
-        const data = await response.json();
-        showResult(data, response.ok);
-
-        if (response.ok) {
-            const statusElement = document.getElementById('mission-status');
-            if (statusElement) {
-                statusElement.textContent = 'ABORTED';
-            }
-        }
-    } catch (error) {
-        showResult({status: 'error', message: 'Stop mission failed: ' + error.message}, false);
-    }
-}
-
-async function clearMission() {
-    try {
-        const response = await fetch('/auto_mission/clear', { method: 'POST' });
-        const data = await response.json();
-        showResult(data, response.ok);
-
-        if (response.ok) {
-            clearMapWaypoints();
-            const statusElement = document.getElementById('mission-status');
-            const currentWPElement = document.getElementById('current-waypoint');
-            if (statusElement) {
-                statusElement.textContent = 'IDLE';
-            }
-            if (currentWPElement) {
-                currentWPElement.textContent = '-';
-            }
-        }
-    } catch (error) {
-        showResult({status: 'error', message: 'Clear mission failed: ' + error.message}, false);
-    }
-}
-
-async function getMissionStatus() {
-    try {
-        const response = await fetch('/auto_mission/status');
-        const data = await response.json();
-        showResult(data, response.ok);
-
-        if (response.ok) {
-            const statusElement = document.getElementById('mission-status');
-            const currentWPElement = document.getElementById('current-waypoint');
-            if (statusElement) {
-                statusElement.textContent = data.mission_status || 'UNKNOWN';
-            }
-            if (currentWPElement) {
-                currentWPElement.textContent = data.current_waypoint || '-';
-            }
-        }
-    } catch (error) {
-        showResult({status: 'error', message: 'Get mission status failed: ' + error.message}, false);
-    }
-}
-
-// Manual waypoint entry
-async function addWaypoint() {
-    const lat = parseFloat(document.getElementById('wp-lat').value);
-    const lon = parseFloat(document.getElementById('wp-lon').value);
-    const alt = parseFloat(document.getElementById('wp-alt').value) || 10;
-    const action = document.getElementById('wp-action').value;
-
-    if (isNaN(lat) || isNaN(lon)) {
-        showResult({status: 'error', message: 'Invalid latitude or longitude'}, false);
-        return;
-    }
-
-    try {
-        const response = await fetch('/auto_mission/add_waypoint', {
-            method: 'POST',
-            headers: {'Content-Type': 'application/json'},
-            body: JSON.stringify({
-                lat: lat,
-                lon: lon,
-                alt: alt,
-                action: action
-            })
-        });
-
-        const data = await response.json();
-        showResult(data, response.ok);
-
-        if (response.ok) {
-            // Add to map if map is initialized
-            if (missionMap) {
-                addWaypointToMap(lat, lon, alt);
-            }
-
-            // Clear input fields
-            document.getElementById('wp-lat').value = '';
-            document.getElementById('wp-lon').value = '';
-            document.getElementById('wp-alt').value = '10';
-        }
-    } catch (error) {
-        showResult({status: 'error', message: 'Add waypoint failed: ' + error.message}, false);
-    }
-}
-
-// Guided Mode Functions
-async function enterGuidedMode() {
-    try {
-        const response = await fetch('/guided_mission/enter_guided', { method: 'POST' });
-        const data = await response.json();
-        showResult(data, response.ok);
-
-        if (response.ok) {
-            const statusElement = document.getElementById('guided-status');
-            if (statusElement) {
-                statusElement.textContent = 'ACTIVE';
-            }
-        }
-    } catch (error) {
-        showResult({status: 'error', message: 'Enter guided mode failed: ' + error.message}, false);
-    }
-}
-
-async function exitGuidedMode() {
-    try {
-        const response = await fetch('/guided_mission/exit_guided', { method: 'POST' });
-        const data = await response.json();
-        showResult(data, response.ok);
-
-        if (response.ok) {
-            const statusElement = document.getElementById('guided-status');
-            if (statusElement) {
-                statusElement.textContent = 'IDLE';
-            }
-        }
-    } catch (error) {
-        showResult({status: 'error', message: 'Exit guided mode failed: ' + error.message}, false);
-    }
-}
-
-async function gotoLocation() {
-    const lat = parseFloat(document.getElementById('goto-lat').value);
-    const lon = parseFloat(document.getElementById('goto-lon').value);
-    const alt = parseFloat(document.getElementById('goto-alt').value) || 10;
-
-    if (isNaN(lat) || isNaN(lon)) {
-        showResult({status: 'error', message: 'Invalid latitude or longitude'}, false);
-        return;
-    }
-
-    try {
-        const response = await fetch('/guided_mission/goto_location', {
-            method: 'POST',
-            headers: {'Content-Type': 'application/json'},
-            body: JSON.stringify({
-                lat: lat,
-                lon: lon,
-                alt: alt
-            })
-        });
-
-        const data = await response.json();
-        showResult(data, response.ok);
-
-        if (response.ok) {
-            const statusElement = document.getElementById('guided-status');
-            if (statusElement) {
-                statusElement.textContent = 'NAVIGATING';
-            }
-        }
-    } catch (error) {
-        showResult({status: 'error', message: 'Go to location failed: ' + error.message}, false);
-    }
-}
-
-async function gotoRelative() {
-    const north = parseFloat(document.getElementById('rel-north').value) || 0;
-    const east = parseFloat(document.getElementById('rel-east').value) || 0;
-    const down = parseFloat(document.getElementById('rel-down').value) || 0;
-
-    try {
-        const response = await fetch('/guided_mission/goto_relative', {
-            method: 'POST',
-            headers: {'Content-Type': 'application/json'},
-            body: JSON.stringify({
-                north: north,
-                east: east,
-                down: down
-            })
-        });
-
-        const data = await response.json();
-        showResult(data, response.ok);
-
-        if (response.ok) {
-            const statusElement = document.getElementById('guided-status');
-            if (statusElement) {
-                statusElement.textContent = 'NAVIGATING';
-            }
-        }
-    } catch (error) {
-        showResult({status: 'error', message: 'Relative movement failed: ' + error.message}, false);
-    }
-}
-
-async function holdPosition() {
-    try {
-        const response = await fetch('/guided_mission/hold_position', { method: 'POST' });
-        const data = await response.json();
-        showResult(data, response.ok);
-
-        if (response.ok) {
-            const statusElement = document.getElementById('guided-status');
-            if (statusElement) {
-                statusElement.textContent = 'HOLDING';
-            }
-        }
-    } catch (error) {
-        showResult({status: 'error', message: 'Hold position failed: ' + error.message}, false);
-    }
-}
-
-async function addToQueue() {
-    const lat = parseFloat(document.getElementById('goto-lat').value);
-    const lon = parseFloat(document.getElementById('goto-lon').value);
-    const alt = parseFloat(document.getElementById('goto-alt').value) || 10;
-
-    if (isNaN(lat) || isNaN(lon)) {
-        showResult({status: 'error', message: 'Invalid latitude or longitude'}, false);
-        return;
-    }
-
-    try {
-        const response = await fetch('/guided_mission/add_to_queue', {
-            method: 'POST',
-            headers: {'Content-Type': 'application/json'},
-            body: JSON.stringify({
-                lat: lat,
-                lon: lon,
-                alt: alt
-            })
-        });
-
-        const data = await response.json();
-        showResult(data, response.ok);
-
-        if (response.ok) {
-            const queueElement = document.getElementById('queue-length');
-            if (queueElement) {
-                queueElement.textContent = data.queue_length || 0;
-            }
-        }
-    } catch (error) {
-        showResult({status: 'error', message: 'Add to queue failed: ' + error.message}, false);
-    }
-}
-
-async function executeQueue() {
-    try {
-        const response = await fetch('/guided_mission/execute_queue', { method: 'POST' });
-        const data = await response.json();
-        showResult(data, response.ok);
-
-        if (response.ok) {
-            const statusElement = document.getElementById('guided-status');
-            const queueElement = document.getElementById('queue-length');
-            if (statusElement) {
-                statusElement.textContent = 'NAVIGATING';
-            }
-            if (queueElement) {
-                queueElement.textContent = data.queue_remaining || 0;
-            }
-        }
-    } catch (error) {
-        showResult({status: 'error', message: 'Execute queue failed: ' + error.message}, false);
-    }
-}
-
-async function clearQueue() {
-    try {
-        const response = await fetch('/guided_mission/clear_queue', { method: 'POST' });
-        const data = await response.json();
-        showResult(data, response.ok);
-
-        if (response.ok) {
-            const queueElement = document.getElementById('queue-length');
-            if (queueElement) {
-                queueElement.textContent = '0';
-            }
-        }
-    } catch (error) {
-        showResult({status: 'error', message: 'Clear queue failed: ' + error.message}, false);
-    }
-}
-
-async function getGuidedStatus() {
-    try {
-        const response = await fetch('/guided_mission/status');
-        const data = await response.json();
-        showResult(data, response.ok);
-
-        if (response.ok) {
-            const statusElement = document.getElementById('guided-status');
-            const queueElement = document.getElementById('queue-length');
-            if (statusElement) {
-                statusElement.textContent = data.guided_status || 'UNKNOWN';
-            }
-            if (queueElement) {
-                queueElement.textContent = data.queue_length || 0;
-            }
-        }
-    } catch (error) {
-        showResult({status: 'error', message: 'Get guided status failed: ' + error.message}, false);
-    }
-}
-
-// Status Management Functions
-async function getQuickStatus() {
-    try {
-        updateStatusInfo("Fetching quick status...", "updating");
-
-        const response = await fetch('/quick_status');
-        const data = await response.json();
-
-        if (response.ok) {
-            updateQuickStatusDisplay(data);
-            showResult({
-                status: 'success',
-                message: 'Quick status updated',
-                data: data
-            }, true);
-        } else {
-            showResult(data, false);
-        }
-
-        updateStatusInfo(`Last quick status: ${new Date().toLocaleTimeString()}`, "updated");
-
-    } catch (error) {
-        showResult({status: 'error', message: 'Quick status failed: ' + error.message}, false);
-        updateStatusInfo("Quick status failed", "error");
-    }
-}
-
-async function getFullStatus() {
-    try {
-        updateStatusInfo("Fetching full status...", "updating");
-
-        const response = await fetch('/status', { method: 'POST' });
-        const data = await response.json();
-
-        if (response.ok) {
-            updateFullStatusDisplay(data);
-            showResult({
-                status: 'success',
-                message: 'Full status updated',
-                summary: {
-                    connected: data.system?.connected,
-                    armed: data.flight?.armed,
-                    mode: data.flight?.mode,
-                    battery: `${data.battery?.voltage?.toFixed(1)}V`,
-                    gps_sats: data.gps?.satellites_visible
-                }
-            }, true);
-        } else {
-            showResult(data, false);
-        }
-
-        updateStatusInfo(`Last full status: ${new Date().toLocaleTimeString()}`, "updated");
-
-    } catch (error) {
-        showResult({status: 'error', message: 'Full status failed: ' + error.message}, false);
-        updateStatusInfo("Full status failed", "error");
-    }
-}
-
-async function refreshStatus() {
-    // Try quick status first, then full if needed
-    await getQuickStatus();
-
-    // If connected, also get some additional info
-    if (isConnected) {
-        setTimeout(() => {
-            getPreArmChecks();
-        }, 500);
-    }
-}
-
-function updateStatusInfo(message, type = "normal") {
-    const statusInfo = document.getElementById('status-update-info');
-    const statusControls = document.querySelector('.status-controls');
-
-    if (statusInfo) {
-        statusInfo.textContent = message;
-    }
-
-    // Update visual state
-    if (statusControls) {
-        statusControls.classList.remove('status-updating', 'status-updated');
-
-        if (type === "updating") {
-            statusControls.classList.add('status-updating');
-        } else if (type === "updated") {
-            statusControls.classList.add('status-updated');
-            setTimeout(() => {
-                statusControls.classList.remove('status-updated');
-            }, 2000);
-        }
-    }
-}
-
-function updateQuickStatusDisplay(data) {
-    // Update basic status displays
-    updateConnectionIndicator(data.connected);
-    isConnected = data.connected;
-    isArmed = data.armed;
-
-    const connElement = document.getElementById('connection-status');
-    const armedElement = document.getElementById('armed-status');
-    const modeElement = document.getElementById('mode-status');
-
-    if (connElement) connElement.textContent = data.connected ? '✅ ONLINE' : '❌ OFFLINE';
-    if (armedElement) armedElement.textContent = data.armed ? '✅ ARMED' : '❌ DISARMED';
-    if (modeElement) modeElement.textContent = data.mode || 'UNKNOWN';
-
-    // Update arming UI
-    updateArmingUI({armed: data.armed});
-}
-
-function updateFullStatusDisplay(data) {
-    // Update all status displays with full data
-    if (data.system) {
-        updateConnectionIndicator(data.system.connected);
-        const connElement = document.getElementById('connection-status');
-        if (connElement) connElement.textContent = data.system.connected ? '✅ ONLINE' : '❌ OFFLINE';
-        isConnected = data.system.connected;
-    }
-
-    if (data.flight) {
-        const armedElement = document.getElementById('armed-status');
-        const modeElement = document.getElementById('mode-status');
-        if (armedElement) armedElement.textContent = data.flight.armed ? '✅ ARMED' : '❌ DISARMED';
-        if (modeElement) modeElement.textContent = data.flight.mode || 'UNKNOWN';
-        isArmed = data.flight.armed;
-        updateArmingUI({armed: data.flight.armed});
-    }
-
-    if (data.gps) {
-        const gpsElement = document.getElementById('gps-status');
-        if (gpsElement) gpsElement.textContent = `${data.gps.satellites_visible || 0} SAT`;
-    }
-
-    if (data.battery) {
-        const batteryElement = document.getElementById('battery-status');
-        if (batteryElement) batteryElement.textContent = `${(data.battery.voltage || 0).toFixed(1)}V`;
-    }
-
-    if (data.flight && data.flight.ground_speed !== undefined) {
-        const speedElement = document.getElementById('speed-status');
-        if (speedElement) speedElement.textContent = `${data.flight.ground_speed.toFixed(1)} m/s`;
-    }
-
-    // Update position and map with heading
-    if (data.location && data.location.latitude && data.location.longitude) {
-        const lat = data.location.latitude;
-        const lon = data.location.longitude;
-        const heading = data.location.heading || 0;
-
-        const posElement = document.getElementById('position-status');
-        if (posElement) posElement.textContent = `${lat.toFixed(6)}, ${lon.toFixed(6)}`;
-
-        // Update drone marker with heading
-        updateDroneMarker(lat, lon, heading);
-    }
-
-    // Update pre-arm checks if available
-    if (data.pre_arm_checks) {
-        updatePreArmChecks(data.pre_arm_checks);
-    }
-}
-
-// Connection Management Functions
-function updateConnectionIndicator(connected) {
-    const indicator = document.getElementById('connection-indicator');
-    if (indicator) {
-        if (connected) {
-            indicator.className = 'connection-status connected';
-            indicator.textContent = '🟢 CONNECTED';
-        } else {
-            indicator.className = 'connection-status disconnected';
-            indicator.textContent = '🔴 DISCONNECTED';
-        }
-    }
-    isConnected = connected;
-}
-
-async function connectDrone() {
-    const connectBtn = document.getElementById('connect-text');
-    const connectionString = document.getElementById('connection-string').value;
-
-    if (connectBtn) connectBtn.innerHTML = '<span class="loading"></span> Connecting...';
-
-    try {
-        const response = await fetch('/connect', {
-            method: 'POST',
-            headers: {'Content-Type': 'application/json'},
-            body: JSON.stringify({
-                connection_string: connectionString,
-                timeout: 10
-            })
-        });
-        const data = await response.json();
-        showResult(data, response.ok);
-
-        if (response.ok) {
-            updateConnectionIndicator(true);
-            if (connectBtn) connectBtn.textContent = '✅ Connected';
-
-            // Get initial status after connection
-            setTimeout(() => {
-                getQuickStatus();
-            }, 1000);
-
-            updateStatusInfo("Connected - Status available on-demand", "updated");
-        } else {
-            updateConnectionIndicator(false);
-            if (connectBtn) connectBtn.textContent = '❌ Connection Failed';
-            updateStatusInfo("Connection failed", "error");
-        }
-    } catch (error) {
-        updateConnectionIndicator(false);
-        if (connectBtn) connectBtn.textContent = '❌ Connection Error';
-        showResult({status: 'error', message: 'Connection failed: ' + error.message}, false);
-        updateStatusInfo("Connection error", "error");
-    }
-
-    setTimeout(() => {
-        if (connectBtn) connectBtn.textContent = '🔌 Connect Drone';
-    }, 3000);
-}
-
-async function disconnectDrone() {
-    try {
-        const response = await fetch('/disconnect', { method: 'POST' });
-        const data = await response.json();
-        showResult(data, response.ok);
-        updateConnectionIndicator(false);
-    } catch (error) {
-        showResult({status: 'error', message: 'Disconnect failed: ' + error.message}, false);
-    }
-}
-
-// Arming Functions
-async function smartArm() {
-    if (!isConnected) {
-        showResult({status: 'error', message: 'Please connect to drone first'}, false);
-        return;
-    }
-
-    const armBtn = document.getElementById('smart-arm-btn');
-    if (armBtn) armBtn.innerHTML = '<span class="loading"></span> Smart Arming...';
-
-    try {
-        const response = await fetch('/smart_arm', { method: 'POST' });
-        const data = await response.json();
-        showResult(data, response.ok);
-        updateArmingUI(data);
-    } catch (error) {
-        showResult({status: 'error', message: 'Smart arm failed: ' + error.message}, false);
-    }
-
-    setTimeout(() => {
-        if (armBtn) armBtn.textContent = '🔧 SMART ARM';
-    }, 3000);
-}
-
-async function simpleArm() {
-    if (!isConnected) {
-        showResult({status: 'error', message: 'Please connect to drone first'}, false);
-        return;
-    }
-
-    try {
-        const response = await fetch('/simple_arm', { method: 'POST' });
-        const data = await response.json();
-        showResult(data, response.ok);
-        updateArmingUI(data);
-    } catch (error) {
-        showResult({status: 'error', message: 'Simple arm failed: ' + error.message}, false);
-    }
-}
-
-async function forceArm() {
-    if (!isConnected) {
-        showResult({status: 'error', message: 'Please connect to drone first'}, false);
-        return;
-    }
-
-    const confirmed = confirm('⚠️ FORCE ARM WARNING ⚠️\n\nThis will bypass safety checks!\nProceed only if you understand the risks.');
-
-    if (!confirmed) {
-        showResult({status: 'info', message: 'Force arm cancelled by user'}, false);
-        return;
-    }
-
-    try {
-        const response = await fetch('/force_arm', { method: 'POST' });
-        const data = await response.json();
-        showResult(data, response.ok);
-        updateArmingUI(data);
-    } catch (error) {
-        showResult({status: 'error', message: 'Force arm failed: ' + error.message}, false);
-    }
-}
-
-async function disarmDrone() {
-    try {
-        const response = await fetch('/disarm', { method: 'POST' });
-        const data = await response.json();
-        showResult(data, response.ok);
-        updateArmingUI({armed: false});
-    } catch (error) {
-        showResult({status: 'error', message: 'Disarm failed: ' + error.message}, false);
-    }
-}
-
-// Flight Control Functions
-async function setMode() {
-    const modeSelect = document.getElementById('flight-mode');
-    if (!modeSelect) return;
-
-    const mode = modeSelect.value;
-    try {
-        const response = await fetch('/mode', {
-            method: 'POST',
-            headers: {'Content-Type': 'application/json'},
-            body: JSON.stringify({mode: mode})
-        });
-        const data = await response.json();
-        showResult(data, response.ok);
-    } catch (error) {
-        showResult({status: 'error', message: 'Mode change failed: ' + error.message}, false);
-    }
-}
-
-async function takeoffSequence() {
-    showResult({status: 'info', message: 'Starting takeoff sequence...'}, true);
-
-    if (!isArmed) {
-        showResult({status: 'error', message: 'Drone must be armed before takeoff'}, false);
-        return;
-    }
-
-    try {
-        // Set GUIDED mode
-        await fetch('/mode', {
-            method: 'POST',
-            headers: {'Content-Type': 'application/json'},
-            body: JSON.stringify({mode: 'GUIDED'})
-        });
-
-        // Gradually increase throttle
-        await new Promise(resolve => setTimeout(resolve, 1000));
-        await fetch('/throttle', {
-            method: 'POST',
-            headers: {'Content-Type': 'application/json'},
-            body: JSON.stringify({throttle: 1600})
-        });
-
-        showResult({status: 'success', message: '🛫 Takeoff sequence initiated - Monitor drone carefully'}, true);
-    } catch (error) {
-        showResult({status: 'error', message: 'Takeoff sequence failed: ' + error.message}, false);
-    }
-}
-
-async function landingSequence() {
-    try {
-        const response = await fetch('/mode', {
-            method: 'POST',
-            headers: {'Content-Type': 'application/json'},
-            body: JSON.stringify({mode: 'LAND'})
-        });
-        showResult({status: 'success', message: '🛬 Landing sequence initiated'}, true);
-    } catch (error) {
-        showResult({status: 'error', message: 'Landing sequence failed: ' + error.message}, false);
-    }
-}
-
-async function returnToLaunch() {
-    try {
-        const response = await fetch('/mode', {
-            method: 'POST',
-            headers: {'Content-Type': 'application/json'},
-            body: JSON.stringify({mode: 'RTL'})
-        });
-        showResult({status: 'success', message: '🏠 Return to Launch activated'}, true);
-    } catch (error) {
-        showResult({status: 'error', message: 'RTL failed: ' + error.message}, false);
-    }
-}
-
-async function emergencyLand() {
-    const confirmed = confirm('🚨 EMERGENCY LANDING 🚨\n\nThis will force the drone to land immediately.\nConfirm emergency landing?');
-
-    if (confirmed) {
-        try {
-            // Set minimum throttle and LAND mode
-            await fetch('/throttle', {
-                method: 'POST',
-                headers: {'Content-Type': 'application/json'},
-                body: JSON.stringify({throttle: 1200})
-            });
-
-            await fetch('/mode', {
-                method: 'POST',
-                headers: {'Content-Type': 'application/json'},
-                body: JSON.stringify({mode: 'LAND'})
-            });
-
-            showResult({status: 'warning', message: '🚨 Emergency landing initiated'}, true);
-        } catch (error) {
-            showResult({status: 'error', message: 'Emergency landing failed: ' + error.message}, false);
-        }
-    }
-}
-
-async function emergencyStop() {
-    const confirmed = confirm('🚨 EMERGENCY STOP 🚨\n\nThis will immediately:\n• Cut throttle to minimum\n• Disarm the drone\n• Stop all motors\n\nConfirm emergency stop?');
-
-    if (confirmed) {
-        try {
-            const response = await fetch('/emergency_stop', { method: 'POST' });
-            const data = await response.json();
-            showResult(data, response.ok);
-            updateArmingUI({armed: false});
-        } catch (error) {
-            showResult({status: 'error', message: 'Emergency stop failed: ' + error.message}, false);
-        }
-    }
-}
-
-// Information Functions
-async function getPreArmChecks() {
-    try {
-        const response = await fetch('/pre_arm_checks');
-        const data = await response.json();
-        showResult(data, response.ok);
-        if (response.ok && data.checks) {
-            updatePreArmChecks(data.checks);
-        }
-    } catch (error) {
-        showResult({status: 'error', message: 'Pre-arm checks failed: ' + error.message}, false);
-    }
-}
-
-async function getHealthCheck() {
-    try {
-        const response = await fetch('/health');
-        const data = await response.json();
-        showResult(data, response.ok);
-    } catch (error) {
-        showResult({status: 'error', message: 'Health check failed: ' + error.message}, false);
-    }
-}
-
-// Throttle Control
-function updateThrottleDisplay() {
-    const slider = document.getElementById('throttle-slider');
-    const display = document.getElementById('throttle-display');
-    const bar = document.getElementById('throttle-bar');
-    const input = document.getElementById('throttle-value');
-
-    if (!slider || !display) return;
-
-    const value = parseInt(slider.value);
-    const percentage = ((value - 1000) / 1000) * 100;
-
-    display.textContent = `${value} (${percentage.toFixed(1)}%)`;
-    if (bar) bar.style.width = `${percentage}%`;
-    if (input) input.value = value;
-}
-
-function updateThrottleSlider() {
-    const input = document.getElementById('throttle-value');
-    const slider = document.getElementById('throttle-slider');
-    if (input && slider) {
-        slider.value = input.value;
-        updateThrottleDisplay();
-    }
-}
-
-// UI Helper Functions
-function updateArmingUI(data) {
-    const armBtn = document.getElementById('smart-arm-btn');
-    if (!armBtn) return;
-
-    if (data.armed) {
-        armBtn.textContent = '✅ ARMED!';
-        armBtn.className = 'btn success armed';
-        isArmed = true;
-    } else {
-        armBtn.textContent = '🔧 SMART ARM';
-        armBtn.className = 'btn success';
-        isArmed = false;
-    }
-}
-
-function updatePreArmChecks(checks) {
-    const container = document.getElementById('pre-arm-checks');
-    if (!container) return;
-
-    container.innerHTML = '';
-
-    for (const [check, info] of Object.entries(checks)) {
-        const div = document.createElement('div');
-        div.className = `check-item check-${info.status.toLowerCase()}`;
-        div.innerHTML = `
-            <strong>${check.toUpperCase()}</strong><br>
-            <small>${info.status}: ${info.message}</small>
-        `;
-        container.appendChild(div);
-    }
-}
-
-function showResult(data, isSuccess) {
-    const resultDiv = document.getElementById('result');
-    if (!resultDiv) return;
-
-    const className = isSuccess ? 'success' : 'error';
-    resultDiv.className = `result ${className}`;
-
-    let resultText;
-    if (typeof data === 'object') {
-        resultText = JSON.stringify(data, null, 2);
-    } else {
-        resultText = data;
-    }
-
-    // Add timestamp
-    const timestamp = new Date().toLocaleTimeString();
-    resultText = `[${timestamp}] ${resultText}`;
-
-    resultDiv.textContent = resultText;
-
-    // Store in history
-    resultHistory.push({
-        timestamp: timestamp,
-        data: data,
-        isSuccess: isSuccess
-    });
-
-    // Keep only last 100 results
-    if (resultHistory.length > 100) {
-        resultHistory = resultHistory.slice(-100);
-    }
-
-    // Auto-scroll if enabled
-    if (autoScrollEnabled) {
-        resultDiv.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
-    }
+/* ---------------------- UI Utilities ---------------------- */
+function showResult(data, ok = true) {
+  const el = document.getElementById('result');
+  if (!el) return;
+  const time = new Date().toLocaleTimeString();
+  const msg = typeof data === 'string' ? data : (data.message || JSON.stringify(data));
+  const prefix = ok ? '✅' : '❌';
+  el.textContent += `\n[${time}] ${prefix} ${msg}`;
+  if (autoScrollEnabled) {
+    el.scrollTop = el.scrollHeight;
+  }
 }
 
 function toggleAutoScroll() {
-    autoScrollEnabled = !autoScrollEnabled;
-    const statusElement = document.getElementById('auto-scroll-status');
-    if (statusElement) {
-        statusElement.textContent = autoScrollEnabled ? 'ON' : 'OFF';
-    }
+  autoScrollEnabled = !autoScrollEnabled;
+  const span = document.getElementById('auto-scroll-status');
+  if (span) span.textContent = autoScrollEnabled ? 'ON' : 'OFF';
+  showResult({ status: 'info', message: `Auto-Scroll ${autoScrollEnabled ? 'enabled' : 'disabled'}` }, true);
 }
 
 function clearResults() {
-    const resultDiv = document.getElementById('result');
-    if (resultDiv) {
-        resultDiv.textContent = 'Results cleared...';
-    }
-    resultHistory = [];
+  const el = document.getElementById('result');
+  if (el) el.textContent = 'Console cleared.';
 }
 
 function exportResults() {
-    const dataStr = JSON.stringify(resultHistory, null, 2);
-    const dataUri = 'data:application/json;charset=utf-8,'+ encodeURIComponent(dataStr);
-
-    const exportFileDefaultName = `drone_log_${new Date().toISOString().slice(0,10)}.json`;
-
-    const linkElement = document.createElement('a');
-    linkElement.setAttribute('href', dataUri);
-    linkElement.setAttribute('download', exportFileDefaultName);
-    linkElement.click();
+  const el = document.getElementById('result');
+  if (!el) return;
+  const blob = new Blob([el.textContent], { type: 'text/plain' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url; a.download = `drone_console_${Date.now()}.log`;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  URL.revokeObjectURL(url);
+  showResult({ status: 'success', message: 'Console exported' }, true);
 }
 
-// Keyboard shortcuts
-document.addEventListener('keydown', function(event) {
-    if (event.ctrlKey) {
-        switch(event.key) {
-            case 'Enter':
-                event.preventDefault();
-                connectDrone();
-                break;
-            case ' ':
-                event.preventDefault();
-                if (isArmed) {
-                    disarmDrone();
-                } else {
-                    smartArm();
-                }
-                break;
-            case 'e':
-                event.preventDefault();
-                emergencyStop();
-                break;
-            case 'r':
-                event.preventDefault();
-                refreshStatus();
-                break;
-            case 's':
-                event.preventDefault();
-                getQuickStatus();
-                break;
-        }
-    }
-
-    if (event.ctrlKey && event.shiftKey) {
-        switch(event.key) {
-            case 'M':
-                event.preventDefault();
-                switchTab('auto-mission');
-                break;
-            case 'G':
-                event.preventDefault();
-                switchTab('guided');
-                break;
-            case 'P':
-                event.preventDefault();
-                switchTab('map');
-                break;
-        }
-    }
-});
-
-console.log('🚁 Drone Mission Planner v16.0 Script Loaded');
-console.log('🎯 Keyboard shortcuts:');
-console.log('Ctrl+Enter = Connect | Ctrl+Space = Arm/Disarm | Ctrl+E = Emergency');
-console.log('Ctrl+R = Refresh Status | Ctrl+S = Quick Status');
-console.log('Ctrl+Shift+M = Auto Mission | Ctrl+Shift+G = Guided | Ctrl+Shift+P = Map');
-
-
-// Debug Controls
-function showDebugControls() {
-    document.getElementById('debug-controls').style.display = 'block';
+/* ---------------------- Fetch Helpers ---------------------- */
+async function apiGet(path) {
+  const r = await fetch(path);
+  return r.json();
 }
 
-function toggleDebugControls() {
-    document.getElementById('debug-controls').style.display = 'none';
+async function apiPost(path, body = {}) {
+
+  const r = await fetch(path, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: Object.keys(body).length ? JSON.stringify(body) : null
+  });
+  const data = await r.json().catch(() => ({}));
+  if (!r.ok) {
+    throw new Error(data?.message || `HTTP ${r.status}`);
+  }
+  return data;
 }
 
-// Simple drone marker fallback
-function addSimpleDroneMarker() {
-    if (!missionMap) {
-        showResult({status: 'error', message: 'Map not initialized'}, false);
-        return;
-    }
-
-    // Remove existing drone marker
-    if (droneMarker) {
-        missionMap.removeLayer(droneMarker);
-    }
-
-    // Use test coordinates
-    const lat = dronePosition.lat || 17.407667;
-    const lon = dronePosition.lon || 78.508312;
-
-    // Create simple circular marker
-    droneMarker = L.circleMarker([lat, lon], {
-        radius: 15,
-        fillColor: '#4caf50',
-        color: 'white',
-        weight: 3,
-        opacity: 1,
-        fillOpacity: 1,
-        className: 'simple-drone-marker'
-    }).addTo(missionMap);
-
-    droneMarker.bindPopup(`
-        <div style="color: black; font-weight: bold; text-align: center;">
-            <h4 style="margin: 0 0 10px 0; color: #4caf50;">🚁 DRONE POSITION</h4>
-            <p>Lat: ${lat.toFixed(6)}<br>Lon: ${lon.toFixed(6)}</p>
-            <button onclick="centerOnDrone()" style="background:#2196f3;color:white;border:none;padding:5px 10px;border-radius:3px;margin:2px;cursor:pointer;">Center</button>
-        </div>
-    `);
-
-    // Center map on drone
-    missionMap.setView([lat, lon], 16);
-
-    showResult({
-        status: 'success',
-        message: 'Simple drone marker added',
-        details: `Position: (${lat}, ${lon})`
-    }, true);
+/* ---------------------- Tab Management ---------------------- */
+function switchTab(tabName) {
+  document.querySelectorAll('.tab-content').forEach(t => t.classList.remove('active'));
+  document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
+  const target = document.getElementById(`${tabName}-tab`);
+  const btn = Array.from(document.querySelectorAll('.tab-btn')).find(b => b.textContent.toLowerCase().includes(tabName.split('-')[0]));
+  if (target) target.classList.add('active');
+  if (btn) btn.classList.add('active');
 }
 
-// Debug drone marker
-function debugDroneMarker() {
-    console.log('🧪 Debug Info:');
-    console.log('Mission Map:', missionMap);
-    console.log('Drone Position:', dronePosition);
-    console.log('Existing Drone Marker:', droneMarker);
+/* ---------------------- Connection ---------------------- */
+async function connectDrone() {
+  try {
 
-    if (!missionMap) {
-        console.log('❌ Map not initialized');
-        switchTab('map');
-        setTimeout(debugDroneMarker, 1000);
-        return;
-    }
-
-    // Force add simple marker
-    addSimpleDroneMarker();
+    const connStr = (document.getElementById('connection-string')?.value || '').trim();
+    console.log("click Connect Drone Function" + connStr);
+    const data = await apiPost('/connect/open', { connection_string: connStr || undefined });
+    setConnectionIndicator(true);
+    showResult(data, true);
+    await refreshStatus();
+  } catch (e) {
+    setConnectionIndicator(false);
+    showResult({ status: 'error', message: `Connect failed: ${e.message}` }, false);
+  }
 }
 
-// Waypoint List Management
-function updateWaypointTable() {
-    const tableBody = document.getElementById('waypoint-table-body');
-    if (!tableBody) return;
+async function disconnectDrone() {
+  try {
+    const data = await apiPost('/connect/close');
+    setConnectionIndicator(false);
+    showResult(data, true);
+  } catch (e) {
+    showResult({ status: 'error', message: `Disconnect failed: ${e.message}` }, false);
+  }
+}
 
-    if (missionWaypoints.length === 0) {
-        tableBody.innerHTML = `
-            <tr class="empty-waypoints">
-                <td colspan="7" style="text-align: center; color: #999; font-style: italic;">
-                    No waypoints added. Click on map to add waypoints.
-                </td>
-            </tr>
-        `;
-        return;
-    }
+function setConnectionIndicator(connected) {
+  const indicator = document.getElementById('connection-indicator');
+  const status = document.getElementById('connection-status');
+  if (indicator) {
+    indicator.textContent = connected ? '🟢 CONNECTED' : '🔴 DISCONNECTED';
+    indicator.classList.toggle('connected', connected);
+    indicator.classList.toggle('disconnected', !connected);
+  }
+  if (status) {
+    status.textContent = connected ? '✅ ONLINE' : '❌ OFFLINE';
+  }
+}
 
-    let html = '';
-    missionWaypoints.forEach((wp, index) => {
-        html += `
-            <tr class="waypoint-row" id="waypoint-row-${index}" onclick="selectWaypoint(${index})">
-                <td><strong>${index + 1}</strong></td>
-                <td><span class="action-badge action-${wp.action.toLowerCase()}">${wp.action}</span></td>
-                <td>${wp.lat.toFixed(6)}</td>
-                <td>${wp.lon.toFixed(6)}</td>
-                <td>${wp.alt}m</td>
-                <td>${wp.speed || 5} m/s</td>
-                <td class="waypoint-actions">
-                    <button class="waypoint-btn edit" onclick="editWaypoint(${index})" title="Edit">✏️</button>
-                    <button class="waypoint-btn move-up" onclick="moveWaypointUp(${index})" title="Move Up" ${index === 0 ? 'disabled' : ''}>⬆️</button>
-                    <button class="waypoint-btn move-down" onclick="moveWaypointDown(${index})" title="Move Down" ${index === missionWaypoints.length - 1 ? 'disabled' : ''}>⬇️</button>
-                    <button class="waypoint-btn delete" onclick="removeWaypointFromTable(${index})" title="Delete">🗑️</button>
-                </td>
-            </tr>
-        `;
+/* ---------------------- Arming & Disarm ---------------------- */
+async function smartArm() {
+  try {
+    const data = await apiPost('/arm/smart');
+    showResult(data, true);
+    await getQuickStatus();
+  } catch (e) {
+    showResult({ status: 'error', message: `Smart ARM failed: ${e.message}` }, false);
+  }
+}
+
+async function simpleArm() {
+  try {
+    const data = await apiPost('/arm/simple');
+    showResult(data, true);
+    await getQuickStatus();
+  } catch (e) {
+    showResult({ status: 'error', message: `Simple ARM failed: ${e.message}` }, false);
+  }
+}
+
+async function forceArm() {
+  try {
+    // Prefer the dedicated forcearm router if present
+    const data = await apiPost('/forcearm/force', { bypass_all_safety: false }).catch(async () => {
+      // Fallback to /arm/force if /forcearm is not present
+      return apiPost('/arm/force');
     });
-
-    tableBody.innerHTML = html;
-    updateWaypointCount();
+    showResult(data, true);
+    await getQuickStatus();
+  } catch (e) {
+    showResult({ status: 'error', message: `Force ARM failed: ${e.message}` }, false);
+  }
 }
 
-// Enhanced waypoint addition with table update
-function addWaypointToMap(lat, lon, alt = 10, action = 'WAYPOINT', speed = 5) {
-    if (!missionMap) return;
+async function disarmDrone() {
+  try {
+    // Prefer safe disarm from disarm module; fallback to /arm/disarm
+    const data = await apiPost('/disarm/safe').catch(async () => apiPost('/arm/disarm'));
+    showResult(data, true);
+    await getQuickStatus();
+  } catch (e) {
+    showResult({ status: 'error', message: `Disarm failed: ${e.message}` }, false);
+  }
+}
 
-    const waypoint = {
-        seq: missionWaypoints.length,
-        lat: lat,
-        lon: lon,
-        alt: alt,
-        action: action,
-        speed: speed
-    };
+async function emergencyStop() {
+  try {
+    // Cut throttle first, then emergency disarm
+    await apiPost('/throttle/cut').catch(() => {});
+    const data = await apiPost('/disarm/emergency');
+    showResult(data, true);
+    await getQuickStatus();
+  } catch (e) {
+    showResult({ status: 'error', message: `Emergency stop failed: ${e.message}` }, false);
+  }
+}
 
-    missionWaypoints.push(waypoint);
+/* ---------------------- Modes & Sequences ---------------------- */
+async function setMode() {
+  try {
+    const modeSel = document.getElementById('flight-mode');
+    const mode = (modeSel?.value || 'LOITER').toUpperCase();
+    const data = await apiPost('/mode/set', { mode });
+    showResult(data, true);
+    await getQuickStatus();
+  } catch (e) {
+    showResult({ status: 'error', message: `Set mode failed: ${e.message}` }, false);
+  }
+}
 
-    // Create marker with different colors based on action
-    let markerColor = '#2196f3';
-    let markerIcon = '📍';
+async function returnToLaunch() {
+  try {
+    const data = await apiPost('/mode/emergency', { mode: 'RTL' });
+    showResult(data, true);
+  } catch (e) {
+    showResult({ status: 'error', message: `RTL failed: ${e.message}` }, false);
+  }
+}
 
-    switch(action) {
-        case 'TAKEOFF':
-            markerColor = '#4caf50';
-            markerIcon = '🛫';
-            break;
-        case 'LAND':
-            markerColor = '#ff9800';
-            markerIcon = '🛬';
-            break;
-        case 'RTL':
-            markerColor = '#9c27b0';
-            markerIcon = '🏠';
-            break;
-        case 'LOITER':
-            markerColor = '#607d8b';
-            markerIcon = '⭕';
-            break;
+async function emergencyLand() {
+  try {
+    const data = await apiPost('/mode/set', { mode: 'LAND' });
+    showResult(data, true);
+  } catch (e) {
+    showResult({ status: 'error', message: `Emergency land failed: ${e.message}` }, false);
+  }
+}
+
+async function takeoffSequence() {
+  try {
+    // Enter GUIDED then send takeoff command
+    await apiPost('/guided/enter');
+    const alt = parseFloat(document.getElementById('wp-alt')?.value || 10);
+    const data = await apiPost('/guided/takeoff', { speed: alt }); // using 'speed' field to pass altitude per router signature
+    showResult(data, true);
+  } catch (e) {
+    showResult({ status: 'error', message: `Takeoff failed: ${e.message}` }, false);
+  }
+}
+
+async function landingSequence() {
+  try {
+    const data = await apiPost('/guided/land').catch(async () => apiPost('/mode/set', { mode: 'LAND' }));
+    showResult(data, true);
+  } catch (e) {
+    showResult({ status: 'error', message: `Landing failed: ${e.message}` }, false);
+  }
+}
+
+/* ---------------------- Throttle ---------------------- */
+function updateThrottleDisplay() {
+  const slider = document.getElementById('throttle-slider');
+  const box = document.getElementById('throttle-value');
+  const disp = document.getElementById('throttle-display');
+  if (!slider || !box || !disp) return;
+  box.value = slider.value;
+  const pct = ((parseInt(slider.value) - 1000) / 10).toFixed(1);
+  disp.textContent = `${slider.value} (${pct}%)`;
+}
+
+function updateThrottleSlider() {
+  const slider = document.getElementById('throttle-slider');
+  const box = document.getElementById('throttle-value');
+  const disp = document.getElementById('throttle-display');
+  if (!slider || !box || !disp) return;
+  slider.value = box.value;
+  const pct = ((parseInt(box.value) - 1000) / 10).toFixed(1);
+  disp.textContent = `${box.value} (${pct}%)`;
+}
+
+async function setThrottle() {
+  try {
+    const val = parseInt(document.getElementById('throttle-value')?.value || '1500', 10);
+    const data = await apiPost('/throttle/set', { throttle: val });
+    showResult(data, true);
+  } catch (e) {
+    showResult({ status: 'error', message: `Throttle failed: ${e.message}` }, false);
+  }
+}
+
+/* ---------------------- Status & Health ---------------------- */
+async function getQuickStatus() {
+  try {
+    const data = await apiGet('/status/quick');
+    setConnectionIndicator(!!data.connected);
+    updateStatusFields(data);
+    showResult({ status: 'success', message: 'Quick status updated' }, true);
+  } catch (e) {
+    showResult({ status: 'error', message: `Quick status failed: ${e.message}` }, false);
+  }
+}
+
+async function getFullStatus() {
+  try {
+    const s = await apiPost('/status/complete');
+    setConnectionIndicator(!!s.system?.connected);
+    // Flight
+    document.getElementById('armed-status').textContent = s.flight?.armed ? '✅ ARMED' : '❌ DISARMED';
+    document.getElementById('mode-status').textContent = s.flight?.mode || 'UNKNOWN';
+    // GPS
+    document.getElementById('gps-status').textContent = `${s.gps?.satellites_visible || 0} SAT`;
+    // Battery
+    document.getElementById('battery-status').textContent = `${(s.battery?.voltage || 0).toFixed(1)}V`;
+    // Position
+    const lat = s.location?.latitude || 0;
+    const lon = s.location?.longitude || 0;
+    if (lat && lon) {
+      document.getElementById('position-status').textContent = `${lat.toFixed(6)}, ${lon.toFixed(6)}`;
+      dronePosition = { lat, lon };
+    } else {
+      document.getElementById('position-status').textContent = 'No Fix';
     }
+    // Pre-arm checks
+    renderPreArmChecks(s.pre_arm_checks || {});
+    updateStatusInfo('Full status fetched');
+    showResult({ status: 'success', message: 'Full status updated' }, true);
+  } catch (e) {
+    showResult({ status: 'error', message: `Full status failed: ${e.message}` }, false);
+  }
+}
 
-    const marker = L.circleMarker([lat, lon], {
-        radius: 8,
-        fillColor: markerColor,
-        color: 'white',
-        weight: 2,
-        opacity: 1,
-        fillOpacity: 0.8
-    }).addTo(missionMap);
+async function refreshStatus() {
+  await getQuickStatus();
+  await getFullStatus();
+}
 
-    // Add popup with waypoint info
-    marker.bindPopup(`
-        <div style="color: white; font-weight: bold; text-align: center;">
-            <h4 style="margin: 0 0 8px 0; color: ${markerColor};">${markerIcon} ${action} ${waypoint.seq + 1}</h4>
-            <div style="background: rgba(0,0,0,0.3); padding: 6px; border-radius: 4px; font-size: 0.9em;">
-                Lat: ${lat.toFixed(6)}<br>
-                Lon: ${lon.toFixed(6)}<br>
-                Alt: ${alt}m | Speed: ${speed}m/s
-            </div>
-            <button onclick="editWaypointFromPopup(${waypoint.seq})" style="background:#ff9800;color:white;border:none;padding:4px 8px;border-radius:3px;margin:3px;cursor:pointer;font-size:0.8em;">Edit</button>
-            <button onclick="removeWaypointFromMap(${waypoint.seq})" style="background:#f44336;color:white;border:none;padding:4px 8px;border-radius:3px;margin:3px;cursor:pointer;font-size:0.8em;">Remove</button>
-        </div>
-    `);
+async function getPreArmChecks() {
+  try {
+    const s = await apiGet('/status/prearm');
+    renderPreArmChecks(s);
+    showResult({ status: 'success', message: 'Pre-arm checks updated' }, true);
+  } catch (e) {
+    showResult({ status: 'error', message: `Pre-arm checks failed: ${e.message}` }, false);
+  }
+}
 
-    waypoint.marker = marker;
+async function getHealthCheck() {
+  try {
+    const s = await apiGet('/status/health');
+    showResult({ status: 'success', message: `Health: ${s.overall}` }, true);
+  } catch (e) {
+    showResult({ status: 'error', message: `Health check failed: ${e.message}` }, false);
+  }
+}
 
-    // Draw line to previous waypoint
-    if (missionWaypoints.length > 1) {
-        const prevWP = missionWaypoints[missionWaypoints.length - 2];
-        const line = L.polyline([
-            [prevWP.lat, prevWP.lon],
-            [lat, lon]
-        ], {color: markerColor, weight: 3, opacity: 0.7}).addTo(missionMap);
-        waypoint.line = line;
+function updateStatusFields(q) {
+  document.getElementById('armed-status').textContent = q.armed ? '✅ ARMED' : '❌ DISARMED';
+  document.getElementById('mode-status').textContent = q.mode || 'UNKNOWN';
+  if (typeof q.gps_sats === 'number') document.getElementById('gps-status').textContent = `${q.gps_sats} SAT`;
+  if (typeof q.battery_voltage === 'number') document.getElementById('battery-status').textContent = `${q.battery_voltage.toFixed(1)}V`;
+  updateStatusInfo('Quick status fetched');
+}
+
+function updateStatusInfo(text) {
+  const el = document.getElementById('status-update-info');
+  if (el) {
+    el.textContent = `Status: ${text} | Mode: On-Demand Only`;
+  }
+}
+
+function renderPreArmChecks(checks) {
+  const holder = document.getElementById('pre-arm-checks');
+  if (!holder) return;
+  holder.innerHTML = '';
+  Object.entries(checks).forEach(([k, info]) => {
+    const status = info.status || 'UNKNOWN';
+    const msg = info.message || '';
+    const div = document.createElement('div');
+    div.className = `check-item ${status.toLowerCase()}`;
+    div.textContent = `${k.toUpperCase()}: ${status} - ${msg}`;
+    holder.appendChild(div);
+  });
+}
+
+/* ---------------------- Mission (AUTO) ---------------------- */
+async function addWaypoint() {
+  try {
+    const lat = parseFloat(document.getElementById('wp-lat').value);
+    const lon = parseFloat(document.getElementById('wp-lon').value);
+    const alt = parseFloat(document.getElementById('wp-alt').value || 10);
+    const action = document.getElementById('wp-action').value || 'WAYPOINT';
+    const data = await apiPost('/mission/waypoint', { lat, lon, alt, action });
+    showResult(data, true);
+    await getMissionStatus();
+  } catch (e) {
+    showResult({ status: 'error', message: `Add waypoint failed: ${e.message}` }, false);
+  }
+}
+
+async function uploadMission() {
+  try {
+    const data = await apiPost('/mission/upload');
+    showResult(data, true);
+    await getMissionStatus();
+  } catch (e) {
+    showResult({ status: 'error', message: `Upload mission failed: ${e.message}` }, false);
+  }
+}
+
+async function startMission() {
+  try {
+    const data = await apiPost('/mission/start');
+    showResult(data, true);
+    await getMissionStatus();
+  } catch (e) {
+    showResult({ status: 'error', message: `Start mission failed: ${e.message}` }, false);
+  }
+}
+
+async function pauseMission() {
+  try {
+    const data = await apiPost('/mission/pause');
+    showResult(data, true);
+    await getMissionStatus();
+  } catch (e) {
+    showResult({ status: 'error', message: `Pause mission failed: ${e.message}` }, false);
+  }
+}
+
+async function resumeMission() {
+  try {
+    const data = await apiPost('/mission/resume');
+    showResult(data, true);
+    await getMissionStatus();
+  } catch (e) {
+    showResult({ status: 'error', message: `Resume mission failed: ${e.message}` }, false);
+  }
+}
+
+async function stopMission() {
+  try {
+    const data = await apiPost('/mission/stop');
+    showResult(data, true);
+    await getMissionStatus();
+  } catch (e) {
+    showResult({ status: 'error', message: `Stop mission failed: ${e.message}` }, false);
+  }
+}
+
+async function clearMission() {
+  try {
+    const data = await apiPost('/mission/clear');
+    showResult(data, true);
+    await getMissionStatus();
+  } catch (e) {
+    showResult({ status: 'error', message: `Clear mission failed: ${e.message}` }, false);
+  }
+}
+
+async function getMissionStatus() {
+  try {
+    const s = await apiGet('/mission/status');
+    document.getElementById('mission-status').textContent = s.mission_status || 'UNKNOWN';
+    document.getElementById('current-waypoint').textContent = (s.current_waypoint ?? '-') + '';
+    document.getElementById('waypoint-count').textContent = (s.total_waypoints ?? 0) + '';
+    showResult({ status: 'success', message: 'Mission status updated' }, true);
+  } catch (e) {
+    showResult({ status: 'error', message: `Get mission status failed: ${e.message}` }, false);
+  }
+}
+
+/* ---------------------- Guided Control ---------------------- */
+async function enterGuidedMode() {
+  try {
+    const data = await apiPost('/guided/enter');
+    showResult(data, true);
+    await getGuidedStatus();
+  } catch (e) {
+    showResult({ status: 'error', message: `Enter GUIDED failed: ${e.message}` }, false);
+  }
+}
+
+async function exitGuidedMode() {
+  try {
+    const data = await apiPost('/guided/exit');
+    showResult(data, true);
+    await getGuidedStatus();
+  } catch (e) {
+    showResult({ status: 'error', message: `Exit GUIDED failed: ${e.message}` }, false);
+  }
+}
+
+async function holdPosition() {
+  try {
+    const data = await apiPost('/guided/hold');
+    showResult(data, true);
+    await getGuidedStatus();
+  } catch (e) {
+    showResult({ status: 'error', message: `Hold position failed: ${e.message}` }, false);
+  }
+}
+
+async function getGuidedStatus() {
+  try {
+    const s = await apiGet('/guided/status');
+    document.getElementById('guided-status').textContent = s.guided_status || 'IDLE';
+    document.getElementById('queue-length').textContent = (s.queue_length || 0) + '';
+    // target distance shown when a target exists and live pos is known
+    const distEl = document.getElementById('target-distance');
+    if (s.current_target && dronePosition.lat && dronePosition.lon) {
+      const d = await apiGet(`/guided/distance_to_target?lat=${dronePosition.lat}&lon=${dronePosition.lon}`);
+      distEl.textContent = (d.distance_m || 0).toFixed(1) + ' m';
+    } else {
+      distEl.textContent = '-';
     }
-
-    // Update the waypoint table
-    updateWaypointTable();
-
-    showResult({
-        status: 'success',
-        message: `${action} waypoint ${waypoint.seq + 1} added`,
-        details: `Location: (${lat.toFixed(6)}, ${lon.toFixed(6)}, ${alt}m, ${speed}m/s)`
-    }, true);
-
-    console.log(`📍 ${action} waypoint ${waypoint.seq + 1} added to map at (${lat.toFixed(6)}, ${lon.toFixed(6)})`);
+    showResult({ status: 'success', message: 'Guided status updated' }, true);
+  } catch (e) {
+    showResult({ status: 'error', message: `Guided status failed: ${e.message}` }, false);
+  }
 }
 
-// Quick waypoint functions
-function addQuickWaypoint() {
-    const action = document.getElementById('quick-action').value;
-    const lat = parseFloat(document.getElementById('quick-lat').value);
-    const lon = parseFloat(document.getElementById('quick-lon').value);
-    const alt = parseFloat(document.getElementById('quick-alt').value) || 10;
-    const speed = parseFloat(document.getElementById('quick-speed').value) || 5;
-
-    if (isNaN(lat) || isNaN(lon)) {
-        showResult({status: 'error', message: 'Please enter valid latitude and longitude'}, false);
-        return;
-    }
-
-    addWaypointToMap(lat, lon, alt, action, speed);
-
-    // Clear form
-    document.getElementById('quick-lat').value = '';
-    document.getElementById('quick-lon').value = '';
-    document.getElementById('quick-alt').value = '10';
-    document.getElementById('quick-speed').value = '5';
+async function gotoLocation() {
+  try {
+    const lat = parseFloat(document.getElementById('goto-lat').value);
+    const lon = parseFloat(document.getElementById('goto-lon').value);
+    const alt = parseFloat(document.getElementById('goto-alt').value || 10);
+    const data = await apiPost('/guided/goto', { lat, lon, alt });
+    showResult(data, true);
+    await getGuidedStatus();
+  } catch (e) {
+    showResult({ status: 'error', message: `Goto failed: ${e.message}` }, false);
+  }
 }
 
-// Predefined waypoint functions
-function addTakeoffWaypoint() {
-    const alt = prompt('Enter takeoff altitude (meters):', '10');
-    if (alt && !isNaN(alt)) {
-        // Use map center or default location
-        const center = missionMap ? missionMap.getCenter() : {lat: 0, lng: 0};
-        addWaypointToMap(center.lat, center.lng, parseFloat(alt), 'TAKEOFF', 5);
-    }
+async function addToQueue() {
+  try {
+    const lat = parseFloat(document.getElementById('goto-lat').value);
+    const lon = parseFloat(document.getElementById('goto-lon').value);
+    const alt = parseFloat(document.getElementById('goto-alt').value || 10);
+    const data = await apiPost('/guided/queue/add', { lat, lon, alt });
+    showResult(data, true);
+    await getGuidedStatus();
+  } catch (e) {
+    showResult({ status: 'error', message: `Add to queue failed: ${e.message}` }, false);
+  }
 }
 
-function addLandWaypoint() {
-    // Use map center or default location
-    const center = missionMap ? missionMap.getCenter() : {lat: 0, lng: 0};
-    addWaypointToMap(center.lat, center.lng, 0, 'LAND', 2);
+async function gotoRelative() {
+  try {
+    const north = parseFloat(document.getElementById('rel-north').value || 0);
+    const east = parseFloat(document.getElementById('rel-east').value || 0);
+    const down = parseFloat(document.getElementById('rel-down').value || 0);
+    const data = await apiPost('/guided/goto_relative', { north, east, down });
+    showResult(data, true);
+    await getGuidedStatus();
+  } catch (e) {
+    showResult({ status: 'error', message: `Relative move failed: ${e.message}` }, false);
+  }
 }
 
-function addRTLWaypoint() {
-    // Use map center or default location
-    const center = missionMap ? missionMap.getCenter() : {lat: 0, lng: 0};
-    addWaypointToMap(center.lat, center.lng, 15, 'RTL', 5);
+async function executeQueue() {
+  try {
+    const data = await apiPost('/guided/queue/execute');
+    showResult(data, true);
+    await getGuidedStatus();
+  } catch (e) {
+    showResult({ status: 'error', message: `Execute queue failed: ${e.message}` }, false);
+  }
 }
 
-// Waypoint table functions
-function selectWaypoint(index) {
-    // Remove previous selection
-    document.querySelectorAll('.waypoint-row').forEach(row => {
-        row.classList.remove('selected');
-    });
-
-    // Select new waypoint
-    const row = document.getElementById(`waypoint-row-${index}`);
-    if (row) {
-        row.classList.add('selected');
-
-        // Highlight on map
-        if (missionWaypoints[index] && missionWaypoints[index].marker) {
-            missionWaypoints[index].marker.openPopup();
-        }
-    }
+async function clearQueue() {
+  try {
+    const data = await apiPost('/guided/queue/clear');
+    showResult(data, true);
+    await getGuidedStatus();
+  } catch (e) {
+    showResult({ status: 'error', message: `Clear queue failed: ${e.message}` }, false);
+  }
 }
 
-function editWaypoint(index) {
-    const wp = missionWaypoints[index];
-    if (!wp) return;
+/* ---------------------- Leaflet Map & Mission List ---------------------- */
+function initializeMap() {
+  if (missionMap) return;
+  missionMap = L.map('mission-map').setView([17.407667, 78.508312], 14);
+  L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+    attribution: '&copy; OSM'
+  }).addTo(missionMap);
 
-    const newLat = prompt('Enter latitude:', wp.lat);
-    const newLon = prompt('Enter longitude:', wp.lon);
-    const newAlt = prompt('Enter altitude (m):', wp.alt);
-    const newSpeed = prompt('Enter speed (m/s):', wp.speed || 5);
+  missionMap.on('click', (e) => {
+    const lat = e.latlng.lat;
+    const lon = e.latlng.lng;
+    const alt = parseFloat(document.getElementById('quick-alt')?.value || 10);
+    const action = (document.getElementById('quick-action')?.value || 'WAYPOINT').toUpperCase();
+    const speed = parseFloat(document.getElementById('quick-speed')?.value || 5);
+    pushMapWaypoint({ lat, lon, alt, action, speed });
+    renderWaypointTable();
+  });
 
-    if (newLat && newLon && newAlt) {
-        // Update waypoint
-        wp.lat = parseFloat(newLat);
-        wp.lon = parseFloat(newLon);
-        wp.alt = parseFloat(newAlt);
-        wp.speed = parseFloat(newSpeed) || 5;
-
-        // Update marker position
-        if (wp.marker) {
-            wp.marker.setLatLng([wp.lat, wp.lon]);
-        }
-
-        // Update table
-        updateWaypointTable();
-
-        showResult({
-            status: 'success',
-            message: `Waypoint ${index + 1} updated`
-        }, true);
-    }
+  showResult({ status: 'success', message: 'Map initialized' }, true);
 }
 
-function moveWaypointUp(index) {
-    if (index > 0) {
-        // Swap waypoints
-        [missionWaypoints[index], missionWaypoints[index - 1]] = [missionWaypoints[index - 1], missionWaypoints[index]];
-
-        // Update sequence numbers
-        missionWaypoints.forEach((wp, i) => {
-            wp.seq = i;
-        });
-
-        updateWaypointTable();
-        updateMapConnections();
-
-        showResult({status: 'success', message: `Waypoint moved up`}, true);
-    }
+function pushMapWaypoint(wp) {
+  missionWaypoints.push(wp);
+  const marker = L.marker([wp.lat, wp.lon], { draggable: false }).addTo(missionMap);
+  marker.bindPopup(`${wp.action} @ ${wp.lat.toFixed(6)}, ${wp.lon.toFixed(6)} alt ${wp.alt}m`);
+  marker.on('contextmenu', () => {
+    missionMap.removeLayer(marker);
+    const idx = waypointMarkers.indexOf(marker);
+    if (idx >= 0) waypointMarkers.splice(idx, 1);
+    removeWaypointByCoord(wp.lat, wp.lon);
+    renderWaypointTable();
+  });
+  waypointMarkers.push(marker);
+  updateWaypointCountBadges();
 }
 
-function moveWaypointDown(index) {
-    if (index < missionWaypoints.length - 1) {
-        // Swap waypoints
-        [missionWaypoints[index], missionWaypoints[index + 1]] = [missionWaypoints[index + 1], missionWaypoints[index]];
-
-        // Update sequence numbers
-        missionWaypoints.forEach((wp, i) => {
-            wp.seq = i;
-        });
-
-        updateWaypointTable();
-        updateMapConnections();
-
-        showResult({status: 'success', message: `Waypoint moved down`}, true);
-    }
+function removeWaypointByCoord(lat, lon) {
+  missionWaypoints = missionWaypoints.filter(w => !(Math.abs(w.lat - lat) < 1e-7 && Math.abs(w.lon - lon) < 1e-7));
+  updateWaypointCountBadges();
 }
 
-function removeWaypointFromTable(index) {
-    removeWaypointFromMap(index);
+function updateWaypointCountBadges() {
+  const disp = document.getElementById('waypoint-count-display');
+  const countTop = document.getElementById('waypoint-count');
+  const len = missionWaypoints.length;
+  if (disp) disp.textContent = `${len}`;
+  if (countTop) countTop.textContent = `${len}`;
+}
+
+function renderWaypointTable() {
+  const body = document.getElementById('waypoint-table-body');
+  if (!body) return;
+  body.innerHTML = '';
+  if (missionWaypoints.length === 0) {
+    const tr = document.createElement('tr');
+    tr.className = 'empty-waypoints';
+    tr.innerHTML = `<td colspan="6" style="text-align:center;color:#999;padding:20px;">No waypoints. Click on map to add.</td>`;
+    body.appendChild(tr);
+    return;
+  }
+
+  missionWaypoints.forEach((wp, idx) => {
+    const tr = document.createElement('tr');
+    tr.innerHTML = `
+      <td>${idx + 1}</td>
+      <td>${wp.action}</td>
+      <td>${wp.lat.toFixed(6)}</td>
+      <td>${wp.lon.toFixed(6)}</td>
+      <td>${wp.alt}</td>
+      <td>
+        <button class="btn small danger" onclick="removeWaypointRow(${idx})">✖</button>
+      </td>
+    `;
+    body.appendChild(tr);
+  });
+}
+
+function removeWaypointRow(i) {
+  const wp = missionWaypoints[i];
+  if (wp) {
+    const marker = waypointMarkers[i];
+    if (marker && missionMap) missionMap.removeLayer(marker);
+    missionWaypoints.splice(i, 1);
+    waypointMarkers.splice(i, 1);
+    renderWaypointTable();
+    updateWaypointCountBadges();
+  }
 }
 
 function clearWaypointList() {
-    clearMapWaypoints();
+  missionWaypoints = [];
+  waypointMarkers.forEach(m => missionMap && missionMap.removeLayer(m));
+  waypointMarkers = [];
+  renderWaypointTable();
+  updateWaypointCountBadges();
 }
 
-function updateMapConnections() {
-    // Remove all existing lines
-    missionWaypoints.forEach(wp => {
-        if (wp.line) {
-            missionMap.removeLayer(wp.line);
-        }
-    });
-
-    // Redraw lines
-    for (let i = 1; i < missionWaypoints.length; i++) {
-        const prevWP = missionWaypoints[i - 1];
-        const currentWP = missionWaypoints[i];
-
-        const line = L.polyline([
-            [prevWP.lat, prevWP.lon],
-            [currentWP.lat, currentWP.lon]
-        ], {color: '#2196f3', weight: 3, opacity: 0.7}).addTo(missionMap);
-
-        currentWP.line = line;
+async function uploadMapMission() {
+  try {
+    if (missionWaypoints.length === 0) {
+      showResult({ status: 'error', message: 'No waypoints to upload' }, false);
+      return;
     }
+    // Clear existing mission on FC
+    await apiPost('/mission/clear').catch(() => {});
+    // Push waypoints then upload
+    for (const wp of missionWaypoints) {
+      await apiPost('/mission/waypoint', {
+        lat: wp.lat, lon: wp.lon, alt: wp.alt,
+        action: wp.action || 'WAYPOINT',
+        speed: wp.speed || 5.0
+      });
+    }
+    const data = await apiPost('/mission/upload');
+    showResult(data, true);
+    await getMissionStatus();
+  } catch (e) {
+    showResult({ status: 'error', message: `Map mission upload failed: ${e.message}` }, false);
+  }
 }
 
-// Enhanced waypoint removal with table update
-function removeWaypointFromMap(seq) {
-    const wpIndex = missionWaypoints.findIndex(wp => wp.seq === seq);
-    if (wpIndex === -1) return;
-
-    const waypoint = missionWaypoints[wpIndex];
-
-    // Remove marker and line
-    if (waypoint.marker) {
-        missionMap.removeLayer(waypoint.marker);
-    }
-    if (waypoint.line) {
-        missionMap.removeLayer(waypoint.line);
-    }
-
-    // Remove from array
-    missionWaypoints.splice(wpIndex, 1);
-
-    // Resequence remaining waypoints
-    missionWaypoints.forEach((wp, index) => {
-        wp.seq = index;
-    });
-
-    // Update table and connections
-    updateWaypointTable();
-    updateMapConnections();
-
-    showResult({
-        status: 'success',
-        message: `Waypoint ${seq + 1} removed`,
-        details: `${missionWaypoints.length} waypoints remaining`
-    }, true);
+function addQuickWaypoint() {
+  const action = (document.getElementById('quick-action')?.value || 'WAYPOINT').toUpperCase();
+  const lat = parseFloat(document.getElementById('quick-lat')?.value);
+  const lon = parseFloat(document.getElementById('quick-lon')?.value);
+  const alt = parseFloat(document.getElementById('quick-alt')?.value || 10);
+  const speed = parseFloat(document.getElementById('quick-speed')?.value || 5);
+  if (isNaN(lat) || isNaN(lon)) {
+    showResult({ status: 'error', message: 'Enter valid lat/lon for Quick Add' }, false);
+    return;
+  }
+  pushMapWaypoint({ lat, lon, alt, action, speed });
+  renderWaypointTable();
 }
 
-// Enhanced clear function with table update
 function clearMapWaypoints() {
-    if (!missionMap) {
-        showResult({status: 'error', message: 'Map not initialized'}, false);
-        return;
-    }
-
-    const waypointCount = missionWaypoints.length;
-
-    missionWaypoints.forEach(wp => {
-        if (wp.marker) missionMap.removeLayer(wp.marker);
-        if (wp.line) missionMap.removeLayer(wp.line);
-    });
-
-    missionWaypoints = [];
-    updateWaypointTable();
-    updateWaypointCount();
-
-    showResult({
-        status: 'success',
-        message: `Map waypoints cleared (${waypointCount} removed)`
-    }, true);
+  clearWaypointList();
+  showResult({ status: 'success', message: 'All map waypoints cleared' }, true);
 }
+
+/* ---------------------- Drone Marker Helpers ---------------------- */
+async function getDroneLocation() {
+  try {
+    const s = await apiPost('/status/complete');
+    const lat = s?.location?.latitude;
+    const lon = s?.location?.longitude;
+    if (typeof lat === 'number' && typeof lon === 'number' && !Number.isNaN(lat) && !Number.isNaN(lon)) {
+      return { lat, lon };
+    }
+  } catch (_) {}
+  return null;
+}
+
+async function addSimpleDroneMarker() {
+  if (!missionMap) {
+    showResult({ status: 'error', message: 'Map not initialized' }, false);
+    return;
+  }
+  if (droneMarker) {
+    missionMap.removeLayer(droneMarker);
+  }
+  const fresh = await getDroneLocation();
+  const lat = fresh?.lat || dronePosition.lat || 17.407667;
+  const lon = fresh?.lon || dronePosition.lon || 78.508312;
+
+  dronePosition = { lat, lon };
+  droneMarker = L.circleMarker([lat, lon], {
+    radius: 15,
+    fillColor: '#4caf50',
+    color: 'white',
+    weight: 3,
+    opacity: 1,
+    fillOpacity: 1,
+    className: 'simple-drone-marker'
+  }).addTo(missionMap);
+
+  droneMarker.bindPopup(`
+    <div style="color: black; font-weight: bold; text-align: center;">
+      <h4 style="margin: 0 0 10px 0; color: #4caf50;">🚁 DRONE POSITION</h4>
+      <p>Lat: ${lat.toFixed(6)}<br>Lon: ${lon.toFixed(6)}</p>
+      <button onclick="centerOnDrone()" style="background:#2196f3;color:white;border:none;padding:5px 10px;border-radius:3px;margin:2px;cursor:pointer;">Center</button>
+    </div>
+  `);
+
+  missionMap.setView([lat, lon], 16);
+  showResult({ status: 'success', message: 'Simple drone marker added', details: `Position: (${lat}, ${lon})` }, true);
+}
+
+function centerOnDrone() {
+  if (missionMap && dronePosition.lat && dronePosition.lon) {
+    missionMap.setView([dronePosition.lat, dronePosition.lon], 16);
+  }
+}
+
+function testDroneMarker() {
+  if (!missionMap) {
+    switchTab('map');
+    setTimeout(() => testDroneMarker(), 600);
+    return;
+  }
+  if (droneMarker) {
+    missionMap.removeLayer(droneMarker);
+  }
+  const testLat = 17.407667;
+  const testLon = 78.508312;
+  droneMarker = L.marker([testLat, testLon], {
+    icon: L.divIcon({
+      className: 'test-drone-icon',
+      html: '<div style="background: #ff0000; color: white; width: 30px; height: 30px; border-radius: 50%; display: flex; align-items: center; justify-content: center; font-size: 16px; border: 3px solid white; box-shadow: 0 0 10px rgba(255,0,0,0.8); animation: pulse 2s infinite;">🚁</div>',
+      iconSize: [30, 30],
+      iconAnchor: [15, 15]
+    })
+  }).addTo(missionMap);
+  droneMarker.bindPopup(`
+    <div style="text-align: center; color: black; font-weight: bold;">
+      <h4 style="color: #ff0000;">🚁 TEST DRONE</h4>
+      <p>Lat: ${testLat}<br>Lon: ${testLon}</p>
+      <button onclick="centerOnDrone()" style="background:#2196f3;color:white;border:none;padding:5px 10px;border-radius:3px;cursor:pointer;">Center</button>
+    </div>
+  `).openPopup();
+  dronePosition = { lat: testLat, lon: testLon };
+  missionMap.setView([testLat, testLon], 16);
+  showResult({ status: 'success', message: 'RED test drone marker added' }, true);
+}
+
+function forceMapRefresh() {
+  if (missionMap) {
+    try { missionMap.remove(); missionMap = null; } catch (_) {}
+  }
+  setTimeout(() => {
+    initializeMap();
+    setTimeout(() => testDroneMarker(), 500);
+  }, 200);
+}
+
+/* ---------------------- Quick Add Buttons ---------------------- */
+function addTakeoffWaypoint() {
+  pushMapWaypoint({ action: 'TAKEOFF', lat: dronePosition.lat || 0, lon: dronePosition.lon || 0, alt: parseFloat(document.getElementById('quick-alt')?.value || 10), speed: 5 });
+  renderWaypointTable();
+}
+
+function addLandWaypoint() {
+  pushMapWaypoint({ action: 'LAND', lat: dronePosition.lat || 0, lon: dronePosition.lon || 0, alt: 0, speed: 0 });
+  renderWaypointTable();
+}
+
+function addRTLWaypoint() {
+  pushMapWaypoint({ action: 'RTL', lat: dronePosition.lat || 0, lon: dronePosition.lon || 0, alt: 0, speed: 0 });
+  renderWaypointTable();
+}
+
+/* ---------------------- DOM Ready ---------------------- */
+document.addEventListener('DOMContentLoaded', () => {
+  try {
+    initializeMap();
+    updateThrottleDisplay();
+    showResult({ status: 'info', message: 'Drone Controller v16.x - UI ready' }, true);
+  } catch (e) {
+    showResult({ status: 'error', message: `Initialization error: ${e.message}` }, false);
+  }
+});

@@ -1,14 +1,22 @@
 """
-Disarm Module
+Disarm Module (with inline FastAPI endpoints)
 
-This module handles safe drone disarming with proper shutdown sequence
-and verification.
+- Safe disarm with pre-disarm safety, command ACK monitoring, and cleanup
+- Emergency disarm (skips safety sequence, sends repeated disarm and cuts throttle)
+- Inline FastAPI router exposes disarm endpoints from this file
 """
 
 from pymavlink import mavutil
 import time
 from typing import Dict, Any
 from connect import DroneConnector
+
+# Optional FastAPI
+try:
+    from fastapi import APIRouter, HTTPException
+    FASTAPI_AVAILABLE = True
+except Exception:
+    FASTAPI_AVAILABLE = False
 
 
 def _get_ack_result_text(result: int) -> str:
@@ -116,23 +124,22 @@ def _execute_pre_disarm_safety(connection) -> Dict[str, Any]:
         safety_steps.append("Throttle reduced to minimum")
         time.sleep(1)
 
-        # Step 2: Set to stable mode if possible
+        # Step 2: Try mode stabilize (best-effort)
         print("🎯 Setting stable flight mode...")
         try:
             connection.mav.set_mode_send(
                 connection.target_system,
                 mavutil.mavlink.MAV_MODE_FLAG_CUSTOM_MODE_ENABLED,
-                0  # STABILIZE mode
+                0  # STABILIZE (firmware-dependent custom number; best-effort)
             )
-            safety_steps.append("Mode set to STABILIZE")
+            safety_steps.append("Mode set to STABILIZE (best-effort)")
             time.sleep(0.5)
         except:
             safety_steps.append("Mode change skipped")
 
-        # Step 3: Clear any active missions or overrides
+        # Step 3: Clear any RC overrides (best-effort)
         print("🧹 Clearing active overrides...")
         try:
-            # Clear RC overrides
             connection.mav.rc_channels_override_send(
                 connection.target_system,
                 connection.target_component,
@@ -233,7 +240,7 @@ class DroneDisarmer:
                 mavutil.mavlink.MAV_CMD_COMPONENT_ARM_DISARM,
                 0,  # confirmation
                 0,  # disarm (0 = disarm, 1 = arm)
-                0, 0, 0, 0, 0, 0  # unused parameters
+                0, 0, 0, 0, 0, 0
             )
 
             # Step 4: Monitor disarm confirmation
@@ -279,7 +286,7 @@ class DroneDisarmer:
                 "status": "error",
                 "message": "❌ Disarm sequence failed",
                 "details": f"Exception during disarming: {str(e)}",
-                "armed": True,  # Assume still armed if error
+                "armed": True,
                 "error_code": "DISARM_EXCEPTION",
                 "recommendations": [
                     "Try disarm command again",
@@ -304,7 +311,7 @@ class DroneDisarmer:
             print("🚨 EMERGENCY DISARM - Skipping safety sequence!")
 
             # Send immediate disarm command multiple times
-            for i in range(3):
+            for _ in range(3):
                 connection.mav.command_long_send(
                     connection.target_system,
                     connection.target_component,
@@ -346,3 +353,36 @@ class DroneDisarmer:
             "recent_attempts": self.disarm_attempts[-5:] if self.disarm_attempts else [],
             "last_attempt": self.disarm_attempts[-1] if self.disarm_attempts else None
         }
+
+    # ---------------- Inline FastAPI endpoints ----------------
+    def build_router(self) -> "APIRouter":
+        """
+        Returns an APIRouter bound to this instance under /disarm:
+          POST /disarm/safe        -> disarm
+          POST /disarm/emergency   -> emergency_disarm
+          GET  /disarm/history     -> get_disarm_history
+        """
+        if not FASTAPI_AVAILABLE:
+            raise RuntimeError("fastapi is not installed; cannot build router")
+
+        router = APIRouter(prefix="/disarm", tags=["Disarm"])
+
+        @router.post("/safe")
+        async def disarm_safe():
+            result = self.disarm()
+            if result.get("status") not in ("success", "info"):
+                raise HTTPException(status_code=400, detail=result.get("message", "Disarm failed"))
+            return result
+
+        @router.post("/emergency")
+        async def disarm_emergency():
+            result = self.emergency_disarm()
+            if result.get("status") != "success":
+                raise HTTPException(status_code=400, detail=result.get("message", "Emergency disarm failed"))
+            return result
+
+        @router.get("/history")
+        async def disarm_history():
+            return self.get_disarm_history()
+
+        return router

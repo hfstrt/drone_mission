@@ -1,14 +1,23 @@
 """
-Drone Connection Management Module
+Drone Connection Management Module (with inline FastAPI endpoints)
 
-This module handles all drone connection operations including
-connection establishment, monitoring, and error handling.
+- Manages serial/UDP/TCP MAVLink connections
+- Adds inline FastAPI router so endpoints live with this class
+- Uses SET_MESSAGE_INTERVAL when possible; falls back to REQUEST_DATA_STREAM
 """
 
-from pymavlink import mavutil
+from typing import Optional, Dict, Any
 import time
 import threading
-from typing import Optional, Dict, Any
+from pymavlink import mavutil
+
+# Optional FastAPI
+try:
+    from fastapi import APIRouter, HTTPException
+    from pydantic import BaseModel
+    FASTAPI_AVAILABLE = True
+except Exception:
+    FASTAPI_AVAILABLE = False
 
 # Check pyserial availability at module level
 try:
@@ -27,20 +36,23 @@ except ImportError as e:
     SERIAL_AVAILABLE = False
     print(f"❌ Serial not installed: {e}")
 
+
 class DroneConnector:
     def __init__(self):
+        # Defaults can be overridden on connect()
         # self.connection_string = "/dev/ttyACM0"  # Linux
-        self.connection_string = "COM13"  # Windows
+        self.connection_string = "COM20"  # Windows default
         self.connection: Optional[mavutil.mavlink_connection] = None
         self.connected = False
         self.target_system = 0
         self.last_heartbeat = 0.0
         self.connection_monitor_thread = None
         self.monitoring = False
-        self.connection_attempts = 0  # Track connection attempts
-        self.last_error = None  # Store last error for debugging
+        self.connection_attempts = 0
+        self.last_error = None
 
-    def connect(self, connection_string: str = None, timeout: int = 10) -> Dict[str, Any]:
+    # ---------------- Core ops ----------------
+    def connect(self, connection_string: str = None, timeout: int = 10, baud: int = 57600) -> Dict[str, Any]:
         """Connect to drone with enhanced error handling and monitoring"""
         if connection_string:
             self.connection_string = connection_string
@@ -67,7 +79,6 @@ class DroneConnector:
                 try:
                     available_ports = [port.device for port in serial.tools.list_ports.comports()]
                     print(f"📡 Available ports: {available_ports}")
-
                     if self.connection_string not in available_ports:
                         return {
                             "status": "error",
@@ -88,25 +99,22 @@ class DroneConnector:
             if self.connection:
                 try:
                     print("🔄 Closing existing connection...")
-                    self.monitoring = False  # Stop monitoring first
+                    self.monitoring = False
                     self.connection.close()
-                    time.sleep(0.5)  # Small delay to ensure clean closure
+                    time.sleep(0.5)
                 except Exception as e:
                     print(f"⚠️ Error closing existing connection: {e}")
                 finally:
                     self.connection = None
 
-            # Create new connection with optimized parameters
-            print(f"🔧 Creating connection with timeout={timeout}s, baud=57600...")
-
+            # Create new connection
+            print(f"🔧 Creating connection with timeout={timeout}s, baud={baud}...")
             try:
-                self.connection = mavutil.mavlink_connection(
-                    self.connection_string,
-                    baud=57600,
-                    timeout=timeout,
-                    autoreconnect=True,
-                    dialect='ardupilotmega'  # Specify ArduPilot dialect
-                )
+                kwargs = dict(timeout=timeout, autoreconnect=True, dialect='ardupilotmega')
+                if self._is_serial_uri(self.connection_string):
+                    kwargs["baud"] = baud
+
+                self.connection = mavutil.mavlink_connection(self.connection_string, **kwargs)
             except Exception as conn_error:
                 return {
                     "status": "error",
@@ -114,7 +122,7 @@ class DroneConnector:
                     "details": f"Connection creation error: {str(conn_error)}",
                     "recommendations": [
                         "Check if port is accessible",
-                        "Try different baud rate (115200, 921600)",
+                        "Try different baud rate (57600, 115200, 921600)",
                         "Close other applications using the port",
                         "Run as administrator if permission issues"
                     ]
@@ -122,20 +130,18 @@ class DroneConnector:
 
             print("⏳ Waiting for heartbeat...")
             start_time = time.time()
-            heartbeat_received = False
 
-            # Wait for heartbeat with better progress indication
             while time.time() - start_time < timeout:
                 elapsed = int(time.time() - start_time)
-                if elapsed % 2 == 0:  # Print every 2 seconds
+                if elapsed % 2 == 0:
                     print(f"⏳ Waiting for heartbeat... ({elapsed}/{timeout}s)")
 
                 msg = self.connection.recv_match(type='HEARTBEAT', blocking=False, timeout=1.0)
                 if msg:
                     self.connected = True
-                    self.target_system = self.connection.target_system
+                    # Use mavutil's resolved target ids if available
+                    self.target_system = self.connection.target_system or getattr(msg, 'get_srcSystem', lambda: 0)()
                     self.last_heartbeat = time.time()
-                    heartbeat_received = True
 
                     print(f"✅ Heartbeat received! Connection established")
                     print(f"📋 System ID: {self.target_system}")
@@ -146,8 +152,8 @@ class DroneConnector:
                     # Start connection monitoring
                     self.start_connection_monitoring()
 
-                    # Request data streams
-                    self.request_data_streams()
+                    # Request message rates
+                    self.configure_message_rates()
 
                     return {
                         "status": "success",
@@ -166,7 +172,6 @@ class DroneConnector:
             # Timeout reached without heartbeat
             self.connected = False
             error_details = f"No heartbeat received within {timeout} seconds"
-
             return {
                 "status": "error",
                 "message": "❌ Connection timeout - No heartbeat received",
@@ -174,13 +179,11 @@ class DroneConnector:
                 "connection_attempts": self.connection_attempts,
                 "recommendations": [
                     "✅ Check if flight controller is powered on and booted",
-                    "✅ Verify USB cable is working (try different cable)",
-                    "✅ Confirm correct COM port in Device Manager",
+                    "✅ Verify cable/network is working",
+                    "✅ Confirm correct port (COM, /dev/tty*, tcp:host:port, udp:host:port)",
                     "✅ Close other software (Mission Planner, QGC, Arduino IDE)",
-                    "✅ Try different baud rates: 115200, 921600",
-                    f"✅ Increase timeout (current: {timeout}s, try 15-20s)",
-                    "✅ Check flight controller firmware is compatible",
-                    "✅ Try rebooting flight controller"
+                    "✅ Try different baud rates: 57600, 115200, 921600 (serial only)",
+                    f"✅ Increase timeout (current: {timeout}s, try 15–20s)"
                 ]
             }
 
@@ -190,49 +193,8 @@ class DroneConnector:
             self.last_error = error_msg
             print(f"❌ Connection exception: {error_msg}")
 
-            # Enhanced error analysis
-            recommendations = []
-
-            if "access is denied" in error_msg.lower() or "permission denied" in error_msg.lower():
-                recommendations = [
-                    "🔑 Permission Issues:",
-                    "  • Run application as Administrator",
-                    "  • Close other applications using the COM port",
-                    "  • Check if Windows has COM port locked"
-                ]
-            elif "device not found" in error_msg.lower() or "no such file" in error_msg.lower():
-                recommendations = [
-                    "📱 Device Issues:",
-                    "  • Check USB cable connection",
-                    "  • Verify device is powered on",
-                    "  • Install or update device drivers",
-                    "  • Try different USB port"
-                ]
-            elif "timeout" in error_msg.lower():
-                recommendations = [
-                    "⏰ Timeout Issues:",
-                    "  • Increase connection timeout",
-                    "  • Check flight controller is responding",
-                    "  • Verify correct baud rate",
-                    "  • Try reconnecting"
-                ]
-            elif "port already open" in error_msg.lower() or "busy" in error_msg.lower():
-                recommendations = [
-                    "🚫 Port Busy:",
-                    "  • Close Mission Planner",
-                    "  • Close QGroundControl",
-                    "  • Close Arduino IDE",
-                    "  • Restart application",
-                    "  • Reboot system if needed"
-                ]
-            else:
-                recommendations = [
-                    "🔧 General troubleshooting:",
-                    "  • Check hardware connections",
-                    "  • Verify COM port number",
-                    "  • Try different baud rate",
-                    "  • Check system logs"
-                ]
+            # Heuristic recommendations
+            recs = self._recommendations_from_error(error_msg)
 
             return {
                 "status": "error",
@@ -240,7 +202,7 @@ class DroneConnector:
                 "details": f"Exception: {error_msg}",
                 "connection_attempts": self.connection_attempts,
                 "last_error": error_msg,
-                "recommendations": recommendations
+                "recommendations": recs
             }
 
     def disconnect(self) -> Dict[str, Any]:
@@ -259,7 +221,7 @@ class DroneConnector:
             # Close connection
             if self.connection:
                 try:
-                    # Send a final message if possible
+                    # Best-effort final heartbeat
                     if hasattr(self.connection, 'mav'):
                         try:
                             self.connection.mav.heartbeat_send(
@@ -268,11 +230,9 @@ class DroneConnector:
                                 0, 0, 0
                             )
                         except:
-                            pass  # Ignore errors during final heartbeat
-
+                            pass
                     self.connection.close()
-                    time.sleep(0.2)  # Small delay for clean closure
-
+                    time.sleep(0.2)
                 except Exception as e:
                     print(f"⚠️ Error during connection close: {e}")
                 finally:
@@ -297,6 +257,7 @@ class DroneConnector:
                 "details": str(e)
             }
 
+    # ---------------- Monitoring ----------------
     def start_connection_monitoring(self):
         """Start background connection monitoring"""
         if self.monitoring:
@@ -320,7 +281,6 @@ class DroneConnector:
 
         while self.monitoring and self.connected:
             try:
-                # Check for heartbeat messages
                 msg = self.connection.recv_match(
                     type='HEARTBEAT',
                     blocking=False,
@@ -329,18 +289,12 @@ class DroneConnector:
 
                 if msg:
                     self.last_heartbeat = time.time()
-                    consecutive_failures = 0  # Reset failure count
-
-                    # Optional: Process heartbeat data
-                    # print(f"💓 Heartbeat: System {msg.get_srcSystem()}, Status {msg.system_status}")
-
+                    consecutive_failures = 0
                 else:
-                    # Check if heartbeat is too old
                     heartbeat_age = time.time() - self.last_heartbeat
-                    if heartbeat_age > 8.0:  # Increased threshold
+                    if heartbeat_age > 8.0:
                         consecutive_failures += 1
                         print(f"⚠️ No heartbeat for {heartbeat_age:.1f}s (failure #{consecutive_failures})")
-
                         if consecutive_failures >= max_failures:
                             print("❌ Connection lost - too many heartbeat failures")
                             self.connected = False
@@ -349,63 +303,89 @@ class DroneConnector:
             except Exception as e:
                 consecutive_failures += 1
                 print(f"📡 Monitor error (#{consecutive_failures}): {e}")
-
                 if consecutive_failures >= max_failures:
                     print("❌ Connection lost - too many monitor errors")
                     self.connected = False
                     break
+                time.sleep(1)
 
-                time.sleep(1)  # Wait longer on error
-
-            time.sleep(0.5)  # Standard monitoring interval
+            time.sleep(0.5)
 
         self.monitoring = False
         print("📡 Connection monitoring stopped")
 
-    # Rest of your methods remain the same...
-    def request_data_streams(self):
-        """Request essential data streams from drone"""
+    # ---------------- Message rates ----------------
+    def configure_message_rates(self):
+        """Request message intervals (preferred) with fallback to legacy streams."""
         if not self.is_connected():
             return
 
         try:
-            print("📊 Requesting data streams...")
+            # Preferred: MAV_CMD_SET_MESSAGE_INTERVAL (in microseconds)
+            def set_rate(msg_id: int, hz: float):
+                interval_us = -1 if hz <= 0 else int(1_000_000 / hz)
+                self.connection.mav.command_long_send(
+                    self.target_system,
+                    self.connection.target_component,
+                    mavutil.mavlink.MAV_CMD_SET_MESSAGE_INTERVAL,
+                    0,
+                    float(msg_id),
+                    float(interval_us),
+                    0, 0, 0, 0, 0
+                )
 
-            # Request system status
+            set_rate(mavutil.mavlink.MAVLINK_MSG_ID_SYS_STATUS, 1.0)
+            set_rate(mavutil.mavlink.MAVLINK_MSG_ID_VFR_HUD, 2.0)
+            set_rate(mavutil.mavlink.MAVLINK_MSG_ID_GLOBAL_POSITION_INT, 5.0)
+            set_rate(mavutil.mavlink.MAVLINK_MSG_ID_GPS_RAW_INT, 2.0)
+            # Optional: EKF_STATUS_REPORT if needed by status monitor
+            try:
+                set_rate(mavutil.mavlink.MAVLINK_MSG_ID_EKF_STATUS_REPORT, 1.0)
+            except Exception:
+                pass
+
+            print("✅ Message intervals configured")
+
+        except Exception as e:
+            print(f"⚠️ SET_MESSAGE_INTERVAL failed, falling back to REQUEST_DATA_STREAM: {e}")
+            self.request_data_streams()
+
+    def request_data_streams(self):
+        """Legacy: request data streams from autopilot."""
+        if not self.is_connected():
+            return
+        try:
+            print("📊 Requesting data streams (legacy)...")
+            # System status
             self.connection.mav.request_data_stream_send(
                 self.target_system,
                 self.connection.target_component,
                 mavutil.mavlink.MAV_DATA_STREAM_EXTENDED_STATUS,
-                2, 1  # 2Hz
+                2, 1
             )
-
-            # Request position data
+            # Position
             self.connection.mav.request_data_stream_send(
                 self.target_system,
                 self.connection.target_component,
                 mavutil.mavlink.MAV_DATA_STREAM_POSITION,
-                2, 1  # 2Hz
+                5, 1
             )
-
-            # Request GPS data
+            # Raw sensors (includes GPS)
             self.connection.mav.request_data_stream_send(
                 self.target_system,
                 self.connection.target_component,
                 mavutil.mavlink.MAV_DATA_STREAM_RAW_SENSORS,
-                2, 1  # 2Hz
+                2, 1
             )
-
             print("✅ Data streams requested")
-
         except Exception as e:
             print(f"Data stream request failed: {e}")
 
+    # ---------------- Utilities ----------------
     def is_connected(self) -> bool:
         """Check if drone is connected and responding"""
         if not self.connected or not self.connection:
             return False
-
-        # Check if heartbeat is recent (increased threshold)
         return time.time() - self.last_heartbeat < 10.0
 
     def get_connection(self) -> Optional[mavutil.mavlink_connection]:
@@ -429,7 +409,6 @@ class DroneConnector:
         """Send heartbeat to drone to maintain connection"""
         if not self.is_connected():
             return False
-
         try:
             self.connection.mav.heartbeat_send(
                 mavutil.mavlink.MAV_TYPE_GCS,
@@ -444,55 +423,35 @@ class DroneConnector:
     def ping_drone(self) -> Dict[str, Any]:
         """Ping drone to test connection"""
         if not self.is_connected():
-            return {
-                "status": "error",
-                "message": "Not connected to drone"
-            }
+            return {"status": "error", "message": "Not connected to drone"}
 
         try:
-            # Send ping
             ping_time = time.time()
             self.connection.mav.ping_send(
-                int(ping_time * 1000000),  # timestamp in microseconds
-                0,  # ping sequence
+                int(ping_time * 1000000),
+                0,
                 self.target_system,
                 self.connection.target_component
             )
-
-            # Wait for pong
             start_wait = time.time()
             while time.time() - start_wait < 2.0:
                 msg = self.connection.recv_match(type='PING', blocking=False, timeout=0.1)
                 if msg:
-                    rtt = (time.time() - ping_time) * 1000  # Round trip time in ms
+                    rtt = (time.time() - ping_time) * 1000
                     return {
                         "status": "success",
-                        "message": f"✅ Ping successful",
+                        "message": "✅ Ping successful",
                         "details": f"Round trip time: {rtt:.1f}ms",
                         "rtt_ms": rtt
                     }
-
-            return {
-                "status": "warning",
-                "message": "⚠️ Ping sent but no response",
-                "details": "Connection might be slow or unstable"
-            }
-
+            return {"status": "warning", "message": "⚠️ Ping sent but no response", "details": "Link may be slow or unstable"}
         except Exception as e:
-            return {
-                "status": "error",
-                "message": "❌ Ping failed",
-                "details": str(e)
-            }
+            return {"status": "error", "message": "❌ Ping failed", "details": str(e)}
 
     def get_available_ports(self) -> Dict[str, Any]:
         """Get list of available COM ports"""
         if not SERIAL_AVAILABLE:
-            return {
-                "ports": [],
-                "error": "pyserial not installed"
-            }
-
+            return {"ports": [], "error": "pyserial not installed"}
         try:
             ports = []
             for port in serial.tools.list_ports.comports():
@@ -501,14 +460,112 @@ class DroneConnector:
                     "description": port.description,
                     "manufacturer": getattr(port, 'manufacturer', 'Unknown')
                 })
-
-            return {
-                "ports": ports,
-                "count": len(ports),
-                "current": self.connection_string
-            }
+            return {"ports": ports, "count": len(ports), "current": self.connection_string}
         except Exception as e:
-            return {
-                "ports": [],
-                "error": str(e)
-            }
+            return {"ports": [], "error": str(e)}
+
+    # ---------------- Helpers ----------------
+    @staticmethod
+    def _is_serial_uri(uri: str) -> bool:
+        return uri.startswith("COM") or uri.startswith("/dev/")
+
+    @staticmethod
+    def _is_com_port(uri: str) -> bool:
+        return uri.upper().startswith("COM")
+
+    @staticmethod
+    def _recommendations_from_error(error_msg: str):
+        em = error_msg.lower()
+        if "access is denied" in em or "permission denied" in em:
+            return [
+                "🔑 Permission Issues:",
+                "  • Run application as Administrator",
+                "  • Close other applications using the COM port",
+                "  • Check if the OS has the port locked"
+            ]
+        if "device not found" in em or "no such file" in em:
+            return [
+                "📱 Device Issues:",
+                "  • Check USB/network connection",
+                "  • Verify device is powered on",
+                "  • Install or update device drivers",
+                "  • Try different USB port"
+            ]
+        if "timeout" in em:
+            return [
+                "⏰ Timeout Issues:",
+                "  • Increase connection timeout",
+                "  • Verify correct baud rate (serial)",
+                "  • Confirm IP/port and link is reachable (net)"
+            ]
+        if "port already open" in em or "busy" in em:
+            return [
+                "🚫 Port Busy:",
+                "  • Close Mission Planner/QGroundControl/Arduino IDE",
+                "  • Restart application",
+                "  • Reboot if still busy"
+            ]
+        return [
+            "🔧 General troubleshooting:",
+            "  • Check hardware connections",
+            "  • Verify COM or tcp/udp string",
+            "  • Try a different baud",
+            "  • Check system logs"
+        ]
+
+    # ---------------- Inline FastAPI endpoints ----------------
+    def build_router(self) -> "APIRouter":
+        """
+        Returns an APIRouter bound to this instance under /connect:
+          POST /connect/open       -> connect
+          POST /connect/close      -> disconnect
+          GET  /connect/info       -> get_connection_info
+          GET  /connect/ports      -> get_available_ports
+          POST /connect/heartbeat  -> send_heartbeat
+          POST /connect/ping       -> ping_drone
+        """
+        if not FASTAPI_AVAILABLE:
+            raise RuntimeError("fastapi is not installed; cannot build router")
+
+        router = APIRouter(prefix="/connect", tags=["Connection"])
+
+        class ConnectRequest(BaseModel):
+            connection_string: Optional[str] = None
+            timeout: int = 10
+            baud: int = 57600
+
+        @router.post("/open")
+        async def connect_open(req: ConnectRequest):
+            result = self.connect(connection_string=req.connection_string or self.connection_string,
+                                  timeout=req.timeout, baud=req.baud)
+            if result.get("status") != "success":
+                raise HTTPException(status_code=400, detail=result.get("message", "Connect failed"))
+            return result
+
+        @router.post("/close")
+        async def connect_close():
+            return self.disconnect()
+
+        @router.get("/info")
+        async def connect_info():
+            return self.get_connection_info()
+
+        @router.get("/ports")
+        async def connect_ports():
+            return self.get_available_ports()
+
+        @router.post("/heartbeat")
+        async def connect_heartbeat():
+            ok = self.send_heartbeat()
+            if not ok:
+                raise HTTPException(status_code=400, detail="Failed to send heartbeat or not connected")
+            return {"status": "success", "message": "Heartbeat sent"}
+
+        @router.post("/ping")
+        async def connect_ping():
+            result = self.ping_drone()
+            if result.get("status") == "error":
+                raise HTTPException(status_code=400, detail=result.get("message", "Ping failed"))
+            return result
+
+        return router

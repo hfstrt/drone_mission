@@ -2,27 +2,30 @@
 <html lang="en">
 <head>
     <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>🚁 Smart Drone Controller v16.0 - Mission Planner</title>
-    <!-- Leaflet CSS - CRITICAL -->
-    <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>🚁 Smart Drone Controller v16.x - Mission Planner</title>
+
+    <!-- Leaflet CSS -->
+    <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+
+    <!-- App CSS -->
     <link rel="stylesheet" href="/ui/style.css">
 </head>
 <body>
 
-<!-- Connection Status -->
+<!-- Connection Status (top-right badge) -->
 <div id="connection-indicator" class="connection-status disconnected">🔴 DISCONNECTED</div>
 
-<!-- Emergency Panel -->
+<!-- Emergency Panel (fixed) -->
 <div class="emergency-panel">
-    <div style="margin-bottom: 10px; font-size: 0.9em;">🚨 EMERGENCY</div>
+    <div style="margin-bottom:10px;font-size:0.9em;">🚨 EMERGENCY</div>
     <button class="emergency-btn" onclick="emergencyStop()">EMERGENCY STOP</button>
 </div>
 
 <div class="container">
     <!-- Header -->
     <div class="header">
-        <h1>🚁 Smart Drone Controller v16.0</h1>
+        <h1>🚁 Smart Drone Controller </h1>
         <p>Enhanced Mission Planner with Interactive Map & Autonomous Flight Control</p>
     </div>
 
@@ -76,16 +79,15 @@
                 </div>
                 <div id="pre-arm-checks" class="pre-arm-checks"></div>
             </div>
+
             <div class="card">
                 <h3>🚀 Connection & Arming</h3>
                 <div class="input-group">
                     <label>Connection String:</label>
-                    <input type="text" id="connection-string" value="/dev/ttyACM0" placeholder="e.g., /dev/ttyACM0, COM3, tcp:127.0.0.1:5760">
+                    <input type="text" id="connection-string" value="COM20" placeholder="e.g., /dev/ttyACM0, COM3, tcp:127.0.0.1:5760">
                 </div>
                 <div class="button-row">
-                    <button class="btn connect" onclick="connectDrone()">
-                        <span id="connect-text">🔌 Connect Drone</span>
-                    </button>
+                    <button class="btn connect" onclick="connectDrone()"><span id="connect-text">🔌 Connect Drone</span></button>
                     <button class="btn" onclick="disconnectDrone()">🔌 Disconnect</button>
                 </div>
                 <div class="arming-section">
@@ -134,13 +136,11 @@
                 </div>
                 <div class="input-group">
                     <label>Throttle Control:</label>
-                    <div style="display: flex; align-items: center; gap: 10px;">
-                        <input type="range" id="throttle-slider" min="1000" max="2000" value="1500"
-                               onchange="updateThrottleDisplay()" style="flex: 1;">
-                        <input type="number" id="throttle-value" min="1000" max="2000" value="1500"
-                               onchange="updateThrottleSlider()" style="width: 80px;">
+                    <div style="display:flex;align-items:center;gap:10px;">
+                        <input type="range" id="throttle-slider" min="1000" max="2000" value="1500" onchange="updateThrottleDisplay()" style="flex:1;">
+                        <input type="number" id="throttle-value" min="1000" max="2000" value="1500" onchange="updateThrottleSlider()" style="width:80px;">
                     </div>
-                    <div id="throttle-display" style="text-align: center; margin-top: 10px; font-weight: bold;">1500 (50.0%)</div>
+                    <div id="throttle-display" style="text-align:center;margin-top:10px;font-weight:bold;">1500 (50.0%)</div>
                     <button class="btn warning" onclick="setThrottle()">🎛️ Set Throttle</button>
                 </div>
                 <div class="control-section">
@@ -254,11 +254,9 @@
         </div>
     </div>
 
-    <!-- FIXED Mission Map Tab -->
+    <!-- Mission Map Tab -->
     <div id="map-tab" class="tab-content">
-        <!-- Full Width Map Section -->
         <div class="full-width-map-section">
-            <!-- Map Controls -->
             <div class="map-controls-bar">
                 <button class="btn success" onclick="centerOnDrone()">🎯 Center on Drone</button>
                 <button class="btn warning" onclick="testDroneMarker()">🚁 Add Drone</button>
@@ -268,13 +266,10 @@
                 <div class="map-instructions">Click map to add waypoints | Right-click to remove</div>
             </div>
 
-            <!-- THE MAP CONTAINER -->
             <div id="mission-map" class="mission-map-container"></div>
         </div>
 
-        <!-- Bottom Waypoint Section -->
         <div class="bottom-waypoint-section">
-            <!-- Left: Waypoint List -->
             <div class="waypoint-list-panel">
                 <div class="waypoint-list-header">
                     <h4>📋 Mission Waypoints (<span id="waypoint-count-display">0</span>)</h4>
@@ -299,7 +294,7 @@
                         </thead>
                         <tbody id="waypoint-table-body">
                         <tr class="empty-waypoints">
-                            <td colspan="6" style="text-align: center; color: #999; padding: 20px;">
+                            <td colspan="6" style="text-align:center;color:#999;padding:20px;">
                                 No waypoints. Click on map to add.
                             </td>
                         </tr>
@@ -308,7 +303,6 @@
                 </div>
             </div>
 
-            <!-- Right: Quick Add Form -->
             <div class="quick-add-panel">
                 <h4>➕ Quick Add</h4>
                 <div class="quick-add-grid">
@@ -337,81 +331,13 @@
             <button class="btn small" onclick="exportResults()">📥 Export</button>
             <button class="btn small danger" onclick="clearResults()">🗑️ Clear</button>
         </div>
-        <div id="result" class="result">
-            Mission Planner ready. Status monitoring is ON-DEMAND ONLY - use status buttons to get updates...
-        </div>
+        <pre id="result" class="result">Mission Planner ready. Status monitoring is ON-DEMAND ONLY - use status buttons to get updates...</pre>
     </div>
 </div>
 
 <!-- Leaflet JavaScript -->
 <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<!-- App JavaScript -->
 <script src="/ui/script.js"></script>
-
-<!-- Additional Functions -->
-<script>
-    function setThrottle() {
-        const throttleValue = parseInt(document.getElementById('throttle-value').value);
-        fetch('/throttle', {
-            method: 'POST',
-            headers: {'Content-Type': 'application/json'},
-            body: JSON.stringify({throttle: throttleValue})
-        })
-        .then(response => response.json())
-        .then(data => showResult(data, true))
-        .catch(error => showResult({status: 'error', message: 'Throttle control failed: ' + error.message}, false));
-    }
-
-    function testDroneMarker() {
-        const testLat = 17.407667;
-        const testLon = 78.508312;
-
-        if (!missionMap) {
-            switchTab('map');
-            setTimeout(() => testDroneMarker(), 1000);
-            return;
-        }
-
-        if (droneMarker) {
-            missionMap.removeLayer(droneMarker);
-        }
-
-        droneMarker = L.marker([testLat, testLon], {
-            icon: L.divIcon({
-                className: 'test-drone-icon',
-                html: '<div style="background: #ff0000; color: white; width: 30px; height: 30px; border-radius: 50%; display: flex; align-items: center; justify-content: center; font-size: 16px; border: 3px solid white; box-shadow: 0 0 10px rgba(255,0,0,0.8); animation: pulse 2s infinite;">🚁</div>',
-                iconSize: [30, 30],
-                iconAnchor: [15, 15]
-            })
-        }).addTo(missionMap);
-
-        droneMarker.bindPopup(`
-            <div style="text-align: center; color: black; font-weight: bold;">
-                <h4 style="color: #ff0000;">🚁 TEST DRONE</h4>
-                <p>Lat: ${testLat}<br>Lon: ${testLon}</p>
-                <button onclick="centerOnDrone()" style="background:#2196f3;color:white;border:none;padding:5px 10px;border-radius:3px;cursor:pointer;">Center</button>
-            </div>
-        `).openPopup();
-
-        dronePosition = { lat: testLat, lon: testLon };
-        missionMap.setView([testLat, testLon], 16);
-
-        showResult({status: 'success', message: 'RED test drone marker added'}, true);
-    }
-
-    function forceMapRefresh() {
-        if (missionMap) {
-            try {
-                missionMap.remove();
-                missionMap = null;
-            } catch (e) {}
-        }
-        setTimeout(() => {
-            initializeMap();
-            setTimeout(() => testDroneMarker(), 500);
-        }, 200);
-    }
-
-    console.log('🚁 Mission Planner v16.0 Loaded');
-</script>
 </body>
 </html>
