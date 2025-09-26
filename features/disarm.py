@@ -10,6 +10,180 @@ import time
 from typing import Dict, Any
 from connect import DroneConnector
 
+
+def _get_ack_result_text(result: int) -> str:
+    """Convert ACK result code to human readable text"""
+    result_map = {
+        0: "ACCEPTED",
+        1: "TEMPORARILY_REJECTED",
+        2: "DENIED",
+        3: "UNSUPPORTED",
+        4: "FAILED",
+        5: "IN_PROGRESS",
+        6: "CANCELLED"
+    }
+    return result_map.get(result, f"UNKNOWN({result})")
+
+
+def _handle_failed_disarm(command_acknowledged: bool) -> Dict[str, Any]:
+    """Handle failed disarm attempt"""
+    if command_acknowledged:
+        return {
+            "status": "error",
+            "message": "❌ DISARM FAILED - Command rejected",
+            "details": "Disarm command was sent but drone remains armed",
+            "armed": True,
+            "error_code": "DISARM_REJECTED",
+            "recommendations": [
+                "🔍 Check if drone is in a mode that prevents disarming",
+                "🛬 Try landing the drone first if airborne",
+                "🎯 Switch to STABILIZE or MANUAL mode",
+                "🔄 Try disarm command again",
+                "📡 Check for system errors or warnings",
+                "🛠️ Manual intervention may be required"
+            ]
+        }
+    else:
+        return {
+            "status": "error",
+            "message": "❌ DISARM FAILED - No acknowledgment",
+            "details": "Disarm command was not acknowledged by flight controller",
+            "armed": True,
+            "error_code": "DISARM_NO_ACK",
+            "recommendations": [
+                "📡 Check MAVLink connection stability",
+                "🔄 Try reconnecting to drone",
+                "🔋 Verify flight controller is responding",
+                "⚡ Check power supply and connections",
+                "🚨 If drone is airborne, prioritize safe landing"
+            ]
+        }
+
+
+def _handle_successful_disarm(connection, safety_result: Dict[str, Any]) -> Dict[str, Any]:
+    """Handle successful disarm"""
+    try:
+        # Final cleanup - ensure all overrides are cleared
+        print("🧹 Final cleanup...")
+        connection.mav.rc_channels_override_send(
+            connection.target_system,
+            connection.target_component,
+            65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535
+        )
+
+        # Wait a moment for systems to settle
+        time.sleep(1)
+
+        return {
+            "status": "success",
+            "message": "✅ DRONE SAFELY DISARMED",
+            "details": "Complete shutdown sequence executed successfully",
+            "armed": False,
+            "safety_sequence": safety_result,
+            "timestamp": time.time(),
+            "recommendations": [
+                "✅ Drone is now in safe state",
+                "🔧 All motors have stopped",
+                "🛡️ Safe to approach drone",
+                "🔌 Throttle overrides cleared",
+                "📊 System ready for next operation",
+                "🔋 Consider disconnecting battery for storage"
+            ]
+        }
+
+    except Exception as e:
+        return {
+            "status": "success",
+            "message": "✅ DRONE DISARMED (cleanup issues)",
+            "details": f"Disarmed successfully but cleanup had issues: {str(e)}",
+            "armed": False,
+            "warning": "Manual verification recommended"
+        }
+
+
+def _execute_pre_disarm_safety(connection) -> Dict[str, Any]:
+    """Execute pre-disarm safety sequence"""
+    safety_steps = []
+
+    try:
+        # Step 1: Reduce throttle to minimum
+        print("🔽 Reducing throttle to minimum...")
+        connection.mav.rc_channels_override_send(
+            connection.target_system,
+            connection.target_component,
+            65535, 65535, 1000, 65535, 65535, 65535, 65535, 65535
+        )
+        safety_steps.append("Throttle reduced to minimum")
+        time.sleep(1)
+
+        # Step 2: Set to stable mode if possible
+        print("🎯 Setting stable flight mode...")
+        try:
+            connection.mav.set_mode_send(
+                connection.target_system,
+                mavutil.mavlink.MAV_MODE_FLAG_CUSTOM_MODE_ENABLED,
+                0  # STABILIZE mode
+            )
+            safety_steps.append("Mode set to STABILIZE")
+            time.sleep(0.5)
+        except:
+            safety_steps.append("Mode change skipped")
+
+        # Step 3: Clear any active missions or overrides
+        print("🧹 Clearing active overrides...")
+        try:
+            # Clear RC overrides
+            connection.mav.rc_channels_override_send(
+                connection.target_system,
+                connection.target_component,
+                65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535
+            )
+            safety_steps.append("RC overrides cleared")
+        except:
+            safety_steps.append("Override clearing failed")
+
+        return {
+            "success": True,
+            "steps_completed": safety_steps,
+            "message": "Pre-disarm safety sequence completed"
+        }
+
+    except Exception as e:
+        return {
+            "success": False,
+            "steps_completed": safety_steps,
+            "error": str(e),
+            "message": "Pre-disarm safety sequence partially completed"
+        }
+
+
+def _check_armed_status(connection) -> Dict[str, Any]:
+    """Check if drone is currently armed"""
+    try:
+        msg = connection.recv_match(type='HEARTBEAT', blocking=False, timeout=2.0)
+
+        if msg:
+            is_armed = bool(msg.base_mode & mavutil.mavlink.MAV_MODE_FLAG_SAFETY_ARMED)
+            return {
+                "is_armed": is_armed,
+                "base_mode": msg.base_mode,
+                "system_status": msg.system_status,
+                "mode": msg.custom_mode
+            }
+        else:
+            # If no heartbeat, assume armed for safety
+            return {
+                "is_armed": True,
+                "error": "No heartbeat - assuming armed for safety"
+            }
+
+    except Exception as e:
+        return {
+            "is_armed": True,
+            "error": str(e)
+        }
+
+
 class DroneDisarmer:
     def __init__(self, connector: DroneConnector):
         self.connector = connector
@@ -37,7 +211,7 @@ class DroneDisarmer:
             print("🛑 Starting safe disarm sequence...")
 
             # Step 1: Check current armed status
-            armed_status = self._check_armed_status(connection)
+            armed_status = _check_armed_status(connection)
             if not armed_status["is_armed"]:
                 return {
                     "status": "info",
@@ -49,7 +223,7 @@ class DroneDisarmer:
 
             # Step 2: Pre-disarm safety sequence
             print("🔧 Executing pre-disarm safety sequence...")
-            safety_result = self._execute_pre_disarm_safety(connection)
+            safety_result = _execute_pre_disarm_safety(connection)
 
             # Step 3: Send disarm command
             print("📤 Sending DISARM command...")
@@ -82,7 +256,7 @@ class DroneDisarmer:
                         if msg.result == mavutil.mavlink.MAV_RESULT_ACCEPTED:
                             print("✅ DISARM command acknowledged")
                         else:
-                            print(f"⚠️ DISARM command result: {self._get_ack_result_text(msg.result)}")
+                            print(f"⚠️ DISARM command result: {_get_ack_result_text(msg.result)}")
 
                     elif msg_type == 'HEARTBEAT':
                         if not (msg.base_mode & mavutil.mavlink.MAV_MODE_FLAG_SAFETY_ARMED):
@@ -96,9 +270,9 @@ class DroneDisarmer:
 
             # Step 5: Post-disarm verification and cleanup
             if disarmed_confirmed:
-                return self._handle_successful_disarm(connection, safety_result)
+                return _handle_successful_disarm(connection, safety_result)
             else:
-                return self._handle_failed_disarm(command_acknowledged)
+                return _handle_failed_disarm(command_acknowledged)
 
         except Exception as e:
             return {
@@ -112,161 +286,6 @@ class DroneDisarmer:
                     "Check connection stability",
                     "Manual intervention may be required",
                     "Verify drone response"
-                ]
-            }
-
-    def _check_armed_status(self, connection) -> Dict[str, Any]:
-        """Check if drone is currently armed"""
-        try:
-            msg = connection.recv_match(type='HEARTBEAT', blocking=False, timeout=2.0)
-
-            if msg:
-                is_armed = bool(msg.base_mode & mavutil.mavlink.MAV_MODE_FLAG_SAFETY_ARMED)
-                return {
-                    "is_armed": is_armed,
-                    "base_mode": msg.base_mode,
-                    "system_status": msg.system_status,
-                    "mode": msg.custom_mode
-                }
-            else:
-                # If no heartbeat, assume armed for safety
-                return {
-                    "is_armed": True,
-                    "error": "No heartbeat - assuming armed for safety"
-                }
-
-        except Exception as e:
-            return {
-                "is_armed": True,
-                "error": str(e)
-            }
-
-    def _execute_pre_disarm_safety(self, connection) -> Dict[str, Any]:
-        """Execute pre-disarm safety sequence"""
-        safety_steps = []
-
-        try:
-            # Step 1: Reduce throttle to minimum
-            print("🔽 Reducing throttle to minimum...")
-            connection.mav.rc_channels_override_send(
-                connection.target_system,
-                connection.target_component,
-                65535, 65535, 1000, 65535, 65535, 65535, 65535, 65535
-            )
-            safety_steps.append("Throttle reduced to minimum")
-            time.sleep(1)
-
-            # Step 2: Set to stable mode if possible
-            print("🎯 Setting stable flight mode...")
-            try:
-                connection.mav.set_mode_send(
-                    connection.target_system,
-                    mavutil.mavlink.MAV_MODE_FLAG_CUSTOM_MODE_ENABLED,
-                    0  # STABILIZE mode
-                )
-                safety_steps.append("Mode set to STABILIZE")
-                time.sleep(0.5)
-            except:
-                safety_steps.append("Mode change skipped")
-
-            # Step 3: Clear any active missions or overrides
-            print("🧹 Clearing active overrides...")
-            try:
-                # Clear RC overrides
-                connection.mav.rc_channels_override_send(
-                    connection.target_system,
-                    connection.target_component,
-                    65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535
-                )
-                safety_steps.append("RC overrides cleared")
-            except:
-                safety_steps.append("Override clearing failed")
-
-            return {
-                "success": True,
-                "steps_completed": safety_steps,
-                "message": "Pre-disarm safety sequence completed"
-            }
-
-        except Exception as e:
-            return {
-                "success": False,
-                "steps_completed": safety_steps,
-                "error": str(e),
-                "message": "Pre-disarm safety sequence partially completed"
-            }
-
-    def _handle_successful_disarm(self, connection, safety_result: Dict[str, Any]) -> Dict[str, Any]:
-        """Handle successful disarm"""
-        try:
-            # Final cleanup - ensure all overrides are cleared
-            print("🧹 Final cleanup...")
-            connection.mav.rc_channels_override_send(
-                connection.target_system,
-                connection.target_component,
-                65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535
-            )
-
-            # Wait a moment for systems to settle
-            time.sleep(1)
-
-            return {
-                "status": "success",
-                "message": "✅ DRONE SAFELY DISARMED",
-                "details": "Complete shutdown sequence executed successfully",
-                "armed": False,
-                "safety_sequence": safety_result,
-                "timestamp": time.time(),
-                "recommendations": [
-                    "✅ Drone is now in safe state",
-                    "🔧 All motors have stopped",
-                    "🛡️ Safe to approach drone",
-                    "🔌 Throttle overrides cleared",
-                    "📊 System ready for next operation",
-                    "🔋 Consider disconnecting battery for storage"
-                ]
-            }
-
-        except Exception as e:
-            return {
-                "status": "success",
-                "message": "✅ DRONE DISARMED (cleanup issues)",
-                "details": f"Disarmed successfully but cleanup had issues: {str(e)}",
-                "armed": False,
-                "warning": "Manual verification recommended"
-            }
-
-    def _handle_failed_disarm(self, command_acknowledged: bool) -> Dict[str, Any]:
-        """Handle failed disarm attempt"""
-        if command_acknowledged:
-            return {
-                "status": "error",
-                "message": "❌ DISARM FAILED - Command rejected",
-                "details": "Disarm command was sent but drone remains armed",
-                "armed": True,
-                "error_code": "DISARM_REJECTED",
-                "recommendations": [
-                    "🔍 Check if drone is in a mode that prevents disarming",
-                    "🛬 Try landing the drone first if airborne",
-                    "🎯 Switch to STABILIZE or MANUAL mode",
-                    "🔄 Try disarm command again",
-                    "📡 Check for system errors or warnings",
-                    "🛠️ Manual intervention may be required"
-                ]
-            }
-        else:
-            return {
-                "status": "error",
-                "message": "❌ DISARM FAILED - No acknowledgment",
-                "details": "Disarm command was not acknowledged by flight controller",
-                "armed": True,
-                "error_code": "DISARM_NO_ACK",
-                "recommendations": [
-                    "📡 Check MAVLink connection stability",
-                    "🔄 Try reconnecting to drone",
-                    "🔋 Verify flight controller is responding",
-                    "⚡ Check power supply and connections",
-                    "🚨 If drone is airborne, prioritize safe landing"
                 ]
             }
 
@@ -319,19 +338,6 @@ class DroneDisarmer:
                 "message": "❌ Emergency disarm failed",
                 "details": str(e)
             }
-
-    def _get_ack_result_text(self, result: int) -> str:
-        """Convert ACK result code to human readable text"""
-        result_map = {
-            0: "ACCEPTED",
-            1: "TEMPORARILY_REJECTED",
-            2: "DENIED",
-            3: "UNSUPPORTED",
-            4: "FAILED",
-            5: "IN_PROGRESS",
-            6: "CANCELLED"
-        }
-        return result_map.get(result, f"UNKNOWN({result})")
 
     def get_disarm_history(self) -> Dict[str, Any]:
         """Get disarm attempt history"""
