@@ -4,11 +4,13 @@ RC Control Module (with inline FastAPI endpoints)
 - Safety limits, per-axis rate limiting, smooth ramping
 - Inline FastAPI router exposes roll/pitch/yaw endpoints
 - Uses RC_CHANNELS_OVERRIDE (Ch1=roll, Ch2=pitch, Ch4=yaw; 1000..2000, 1500 center)
+- Added: move_forward, move_backward, turn_angle + endpoints
 """
 
 import time
+import math
 import threading
-from typing import Dict, Any, Optional
+from typing import Dict, Any, Optional, Tuple
 
 from pymavlink import mavutil
 from connect import DroneConnector  # same connector as ThrottleController
@@ -66,6 +68,43 @@ class RCController:
             master.target_system, master.target_component,
             roll_pwm, pitch_pwm, 0, yaw_pwm, 0, 0, 0, 0
         )
+
+    # --- NEW: state/query helpers for motion ---
+    def _get_gps(self, timeout: float = 0.5) -> Optional[Tuple[float, float]]:
+        """Return (lat, lon) in degrees from GLOBAL_POSITION_INT."""
+        if not self.connector.is_connected():
+            return None
+        m = self.connector.get_connection().recv_match(
+            type=["GLOBAL_POSITION_INT"], blocking=True, timeout=timeout
+        )
+        if not m:
+            return None
+        return float(m.lat) / 1e7, float(m.lon) / 1e7
+
+    def _get_yaw_rad(self, timeout: float = 0.5) -> Optional[float]:
+        """Return yaw (rad) from ATTITUDE."""
+        if not self.connector.is_connected():
+            return None
+        m = self.connector.get_connection().recv_match(
+            type=["ATTITUDE"], blocking=True, timeout=timeout
+        )
+        return None if not m else float(m.yaw)
+
+    @staticmethod
+    def _meters_per_deg(lat_deg: float) -> Tuple[float, float]:
+        """Approx local meters per degree lat/lon near latitude."""
+        lat = math.radians(lat_deg)
+        m_per_deg_lat = 111132.92 - 559.82 * math.cos(2 * lat) + 1.175 * math.cos(4 * lat)
+        m_per_deg_lon = 111412.84 * math.cos(lat) - 93.5 * math.cos(3 * lat)
+        return m_per_deg_lat, m_per_deg_lon
+
+    @staticmethod
+    def _body_dx(lat0, lon0, lat1, lon1, yaw0) -> float:
+        """Forward distance in meters along body-X from (lat0,lon0) to (lat1,lon1)."""
+        m_lat, m_lon = RCController._meters_per_deg(lat0)
+        dn = (lat1 - lat0) * m_lat
+        de = (lon1 - lon0) * m_lon
+        return math.cos(yaw0) * dn + math.sin(yaw0) * de
 
     # ------------- Core API -------------
     def set_rc(self, roll: float, pitch: float, yaw: float, *, auto_ramp: Optional[bool] = None, is_pwm: bool = False) -> Dict[str, Any]:
@@ -258,6 +297,122 @@ class RCController:
         except Exception as e:
             return {"status": "error", "message": "❌ RC configuration failed", "details": str(e)}
 
+    # -------- NEW: distance moves and angle turn --------
+    def move_forward(self, distance_m: float, pitch_norm: float = -0.20, timeout: float = 15.0) -> Dict[str, Any]:
+        """Move forward by distance_m meters using pitch override and GPS feedback."""
+        if not self.connector.is_connected():
+            return {"status": "error", "message": "Not connected"}
+        origin = self._get_gps()
+        yaw0 = self._get_yaw_rad()
+        if not origin or yaw0 is None:
+            return {"status": "error", "message": "GPS/ATT unavailable"}
+        lat0, lon0 = origin
+
+        r = self.set_rc(0.0, pitch_norm, 0.0, auto_ramp=True, is_pwm=False)
+        if r.get("status") != "success":
+            return r
+
+        start = time.time()
+        traveled = 0.0
+        while time.time() - start < timeout:
+            pos = self._get_gps()
+            if pos:
+                traveled = self._body_dx(lat0, lon0, pos[0], pos[1], yaw0)
+                if traveled >= distance_m:
+                    break
+            time.sleep(0.2)
+
+        self.center_rc()
+        return {
+            "status": "success" if traveled >= 0.9 * distance_m else "warning",
+            "message": f"Forward ~{traveled:.2f} m",
+            "distance": round(traveled, 2),
+        }
+
+    def move_backward(self, distance_m: float, pitch_norm: float = +0.20, timeout: float = 15.0) -> Dict[str, Any]:
+        """Move backward by distance_m meters using positive pitch and GPS feedback."""
+        if not self.connector.is_connected():
+            return {"status": "error", "message": "Not connected"}
+        origin = self._get_gps()
+        yaw0 = self._get_yaw_rad()
+        if not origin or yaw0 is None:
+            return {"status": "error", "message": "GPS/ATT unavailable"}
+        lat0, lon0 = origin
+
+        r = self.set_rc(0.0, pitch_norm, 0.0, auto_ramp=True, is_pwm=False)
+        if r.get("status") != "success":
+            return r
+
+        start = time.time()
+        traveled = 0.0
+        while time.time() - start < timeout:
+            pos = self._get_gps()
+            if pos:
+                dx = self._body_dx(lat0, lon0, pos[0], pos[1], yaw0)
+                traveled = max(traveled, -dx)  # backward is negative body-x
+                if traveled >= distance_m:
+                    break
+            time.sleep(0.2)
+
+        self.center_rc()
+        return {
+            "status": "success" if traveled >= 0.9 * distance_m else "warning",
+            "message": f"Backward ~{traveled:.2f} m",
+            "distance": round(traveled, 2),
+        }
+
+    def turn_angle(self, angle_deg: float, method: str = "rc", yaw_rate_deg_s: float = 30.0, timeout_scale: float = 2.0) -> Dict[str, Any]:
+        """
+        Turn by relative angle (deg).
+        method="rc"      -> RC yaw override with ATTITUDE feedback (works in manual/poshold modes).
+        method="guided"  -> MAV_CMD_CONDITION_YAW (use when vehicle is in GUIDED).
+        """
+        if not self.connector.is_connected():
+            return {"status": "error", "message": "Not connected"}
+
+        if method.lower() == "guided":
+            try:
+                m = self.connector.get_connection()
+                direction = 1 if angle_deg >= 0 else -1
+                m.mav.command_long_send(
+                    m.target_system, m.target_component,
+                    mavutil.mavlink.MAV_CMD_CONDITION_YAW, 0,
+                    abs(float(angle_deg)),          # param1: angle
+                    float(yaw_rate_deg_s),          # param2: deg/s
+                    direction,                      # param3: 1 CW, -1 CCW
+                    1,                              # param4: relative
+                    0, 0, 0
+                )
+                # simple wait bounded by expected time
+                time.sleep(abs(angle_deg) / max(5.0, yaw_rate_deg_s) + 1.0)
+                return {"status": "success", "message": f"Turned ~{angle_deg} deg (guided)"}
+            finally:
+                self.center_rc()
+
+        # RC-based yaw
+        yaw0 = self._get_yaw_rad()
+        if yaw0 is None:
+            return {"status": "error", "message": "ATT yaw unavailable"}
+        direction = 1 if angle_deg > 0 else -1
+        yaw_norm = 0.25 * direction
+        r = self.set_rc(0.0, 0.0, yaw_norm, auto_ramp=True, is_pwm=False)
+        if r.get("status") != "success":
+            return r
+
+        start = time.time()
+        target = abs(angle_deg)
+        while time.time() - start < (target / max(5.0, yaw_rate_deg_s)) * timeout_scale + 5.0:
+            y = self._get_yaw_rad()
+            if y is not None:
+                # shortest angular difference
+                dy = abs((y - yaw0 + math.pi) % (2 * math.pi) - math.pi)
+                if math.degrees(dy) >= target:
+                    break
+            time.sleep(0.05)
+
+        self.center_rc()
+        return {"status": "success", "message": f"Turned ~{angle_deg} deg (rc)"}
+
     # ------------- Inline FastAPI endpoints -------------
     def build_router(self) -> "APIRouter":
         """
@@ -267,6 +422,9 @@ class RCController:
           POST /rc/stop_override -> stop_rc_override
           GET  /rc/status        -> get_rc_status
           POST /rc/config        -> configure_rc
+          POST /rc/forward       -> move_forward
+          POST /rc/backward      -> move_backward
+          POST /rc/turn          -> turn_angle
         """
         if not FASTAPI_AVAILABLE:
             raise RuntimeError("fastapi is not installed; cannot build router")
@@ -274,8 +432,6 @@ class RCController:
         router = APIRouter(prefix="/rc", tags=["RC"])
 
         class SetRCRequest(BaseModel):
-            # By default treat inputs as normalized [-1..1].
-            # Example: {"roll": 0, "pitch": 0, "yaw": 0}
             roll: float = Field(0.0, description="Roll: normalized [-1..1] or PWM if is_pwm=true")
             pitch: float = Field(0.0, description="Pitch: normalized [-1..1] or PWM if is_pwm=true")
             yaw: float = Field(0.0, description="Yaw: normalized [-1..1] or PWM if is_pwm=true")
@@ -287,6 +443,18 @@ class RCController:
             auto_ramp_enabled: Optional[bool] = None
             ramp_step: Optional[int] = None
             ramp_delay: Optional[float] = None
+
+        # NEW request bodies
+        class MoveRequest(BaseModel):
+            distance_m: float = Field(5.0, description="Target translation in meters (approx)")
+            pitch_norm: Optional[float] = Field(None, description="Normalized pitch [-1..1]; defaults used if None")
+            timeout: float = 15.0
+
+        class TurnRequest(BaseModel):
+            angle_deg: float = Field(..., description="Relative yaw angle (+CW, -CCW)")
+            method: str = Field("rc", description="rc | guided")
+            yaw_rate_deg_s: float = 30.0
+            timeout_scale: float = 2.0
 
         @router.post("/set")
         async def rc_set(req: SetRCRequest):
@@ -315,6 +483,29 @@ class RCController:
             result = self.configure_rc({k: v for k, v in req.dict().items() if v is not None})
             if result.get("status") != "success":
                 raise HTTPException(status_code=400, detail=result.get("message", "Config update failed"))
+            return result
+
+        @router.post("/forward")
+        async def rc_forward(req: MoveRequest):
+            pitch = req.pitch_norm if req.pitch_norm is not None else -0.20
+            result = self.move_forward(req.distance_m, pitch_norm=pitch, timeout=req.timeout)
+            if result.get("status") not in ("success", "warning"):
+                raise HTTPException(status_code=400, detail=result.get("message", "Forward failed"))
+            return result
+
+        @router.post("/backward")
+        async def rc_backward(req: MoveRequest):
+            pitch = req.pitch_norm if req.pitch_norm is not None else +0.20
+            result = self.move_backward(req.distance_m, pitch_norm=pitch, timeout=req.timeout)
+            if result.get("status") not in ("success", "warning"):
+                raise HTTPException(status_code=400, detail=result.get("message", "Backward failed"))
+            return result
+
+        @router.post("/turn")
+        async def rc_turn(req: TurnRequest):
+            result = self.turn_angle(req.angle_deg, method=req.method, yaw_rate_deg_s=req.yaw_rate_deg_s, timeout_scale=req.timeout_scale)
+            if result.get("status") != "success":
+                raise HTTPException(status_code=400, detail=result.get("message", "Turn failed"))
             return result
 
         return router

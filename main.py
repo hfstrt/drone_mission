@@ -29,6 +29,7 @@ from features.throttle import ThrottleController
 from features.auto_mission import AutoMission
 from features.guided_mission import GuidedMission
 from features.rc_controll import RCController
+from features.multi_mode_profile import MultiMode
 
 connector = None
 armer = None
@@ -40,6 +41,7 @@ throttlecontroller = None
 automission = None
 guidedmission = None
 rccontoll = None
+multimode = None
 
 
 def mount_static_ui(app: FastAPI):
@@ -68,7 +70,8 @@ def add_basic_routes(app: FastAPI):
                 "throttle": throttlecontroller is not None,
                 "automission": automission is not None,
                 "guided": guidedmission is not None,
-                "RCController":RCController is not None
+                "RCController":RCController is not None,
+                "MultiMode":MultiMode is not None
             },
         }
 
@@ -103,6 +106,7 @@ async def lifespan(app: FastAPI):
         statusmonitor = StatusMonitor(connector)
         throttlecontroller = ThrottleController(connector)
         rccontoll = RCController(connector)
+        multimode = MultiMode(connector)
         automission = AutoMission(connector, armer=armer, mode_controller=modecontroller, throttle_controller=throttlecontroller)
         try:
             guidedmission = GuidedMission(connector)
@@ -120,6 +124,7 @@ async def lifespan(app: FastAPI):
         app.include_router(statusmonitor.build_router())
         app.include_router(automission.build_router())
         app.include_router(rccontoll.build_router())
+        app.include_router(multimode.build_router())
         if guidedmission:
             app.include_router(guidedmission.build_router())
         print("✅ All routers mounted successfully")
@@ -200,4 +205,5 @@ def build_app() -> FastAPI:
 if __name__ == "__main__":
     app = build_app()
     print("🚀 http://127.0.0.1:8000/docs (Swagger at /docs, ReDoc at /redoc)")
+    print(" http://127.0.0.1:8000/ui ")
     uvicorn.run(app, host="127.0.0.1", port=8000, reload=False, log_level="info")
