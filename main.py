@@ -28,6 +28,7 @@ from features.status import StatusMonitor
 from features.throttle import ThrottleController
 from features.auto_mission import AutoMission
 from features.guided_mission import GuidedMission
+from features.rc_controll import RCController
 
 connector = None
 armer = None
@@ -38,6 +39,7 @@ statusmonitor = None
 throttlecontroller = None
 automission = None
 guidedmission = None
+rccontoll = None
 
 
 def mount_static_ui(app: FastAPI):
@@ -66,6 +68,7 @@ def add_basic_routes(app: FastAPI):
                 "throttle": throttlecontroller is not None,
                 "automission": automission is not None,
                 "guided": guidedmission is not None,
+                "RCController":RCController is not None
             },
         }
 
@@ -99,6 +102,7 @@ async def lifespan(app: FastAPI):
         modecontroller = ModeController(connector)
         statusmonitor = StatusMonitor(connector)
         throttlecontroller = ThrottleController(connector)
+        rccontoll = RCController(connector)
         automission = AutoMission(connector, armer=armer, mode_controller=modecontroller, throttle_controller=throttlecontroller)
         try:
             guidedmission = GuidedMission(connector)
@@ -115,6 +119,7 @@ async def lifespan(app: FastAPI):
         app.include_router(throttlecontroller.build_router())
         app.include_router(statusmonitor.build_router())
         app.include_router(automission.build_router())
+        app.include_router(rccontoll.build_router())
         if guidedmission:
             app.include_router(guidedmission.build_router())
         print("✅ All routers mounted successfully")
